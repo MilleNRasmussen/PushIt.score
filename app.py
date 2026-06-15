@@ -1156,50 +1156,50 @@ def recent_matches():
                 )
     
         # 🔥 timestamp
-        cur.execute("""
-            SELECT Timestamp
-            FROM MatchDetailPoint
-            WHERE MatchHeaderID = %s
-            AND Deleted = 0
-            ORDER BY ID DESC
-            LIMIT 1
-""", (match_id,))
-        last = cur.fetchone() or {}
+            cur.execute("""
+                SELECT Timestamp
+                FROM MatchDetailPoint
+                WHERE MatchHeaderID = %s
+                AND Deleted = 0
+                ORDER BY ID DESC
+                LIMIT 1
+    """, (match_id,))
+            last = cur.fetchone() or {}
 
-        # 🔥 spillere
-        cur.execute("""
-            SELECT mp.PlayerNumber, u.Navn, mp.PlayerID
-            FROM MatchPlayers mp
-            JOIN Users u ON u.ID = mp.PlayerID
-            WHERE mp.MatchID = %s
-            ORDER BY mp.PlayerNumber
-        """, (match_id,))
-players = cur.fetchall()
+            # 🔥 spillere
+            cur.execute("""
+                SELECT mp.PlayerNumber, u.Navn, mp.PlayerID
+                FROM MatchPlayers mp
+                JOIN Users u ON u.ID = mp.PlayerID
+                WHERE mp.MatchID = %s
+                ORDER BY mp.PlayerNumber
+            """, (match_id,))
+    players = cur.fetchall()
 
-            if len(players) == 2:
-                home = [{
-                    "name": players[0]["Navn"],
-                    "playerid": players[0]["PlayerID"]
-                }]
-                away = [{
-                    "name": players[1]["Navn"],
-                    "playerid": players[1]["PlayerID"]
-                }]
-            else:
-                home = [
-                    {
-                        "name": p["Navn"],
-                        "playerid": p["PlayerID"]
-                    }
-                    for p in players if p["PlayerNumber"] in (1, 2)
-               ]
-                away = [
-                    {
-                        "name": p["Navn"],
-                        "playerid": p["PlayerID"]
-                    }
-                    for p in players if p["PlayerNumber"] in (3, 4)
+                if len(players) == 2:
+                    home = [{
+                        "name": players[0]["Navn"],
+                        "playerid": players[0]["PlayerID"]
+                    }]
+                    away = [{
+                        "name": players[1]["Navn"],
+                        "playerid": players[1]["PlayerID"]
+                    }]
+                else:
+                    home = [
+                        {
+                            "name": p["Navn"],
+                            "playerid": p["PlayerID"]
+                        }
+                        for p in players if p["PlayerNumber"] in (1, 2)
                 ]
+                    away = [
+                        {
+                            "name": p["Navn"],
+                            "playerid": p["PlayerID"]
+                        }
+                        for p in players if p["PlayerNumber"] in (3, 4)
+                    ]
 
             result.append({
                 "id": match_id,
