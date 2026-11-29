@@ -1208,9 +1208,9 @@ def reset_live_setup(data: dict):
 
     finally:
         conn.close()
-# =====================================================
-# Live token
-# =====================================================
+
+
+
 
 @app.get("/api/live/{token}")
 def get_live_match(token: str):
@@ -1218,239 +1218,21 @@ def get_live_match(token: str):
     cur = conn.cursor()
 
     try:
-
-        # ==========================================
-        # 1. Er token koblet til en turnering?
-        # ==========================================
+        # Find the latest active match for this public token.
         cur.execute("""
-            SELECT
-                TournamentID,
-                GroupName
-            FROM TournamentGroups
-            WHERE ScreenToken = %s
-            ORDER BY CreatedAt DESC
-            LIMIT 1
-        """, (token,))
-
-        group = cur.fetchone()
-
-        # ==========================================
-        # TURNERING
-        # ==========================================
-        if group:
-
-            tournament_id = group["TournamentID"]
-            group_name = group["GroupName"]
-            group_no = ord(group_name.upper()) - 64
-
-            # Find aktiv turneringskamp
-            cur.execute("""
-                SELECT
-                    mh.ID,
-                    mh.Status
-                FROM MatchHeader mh
-                JOIN Tournaments t
-                    ON t.ID = mh.TournamentID
-                WHERE mh.PublicToken = %s
-                AND mh.TournamentID = %s
-                AND mh.Status IN (
-                    'Live',
-                    'FinishedPending',
-                    'SystemPaused'
-                )
-                AND t.Status <> 'Closed'
-                ORDER BY mh.ID DESC
-                LIMIT 1
-            """, (
-                token,
-                tournament_id
-            ))
-
-            match = cur.fetchone()
-
-            # ==========================================
-            # Find næste kamp der mangler MatchID
-            # ==========================================
-            cur.execute("""
-                SELECT
-                    ID,
-                    HomeTeamID,
-                    AwayTeamID
-                FROM TournamentMatches
-                WHERE TournamentID = %s
-                AND GroupNo = %s
-                AND MatchID IS NULL
-                ORDER BY Round, ID
-                LIMIT 1
-            """, (
-                tournament_id,
-                group_no
-            ))
-
-            tm = cur.fetchone()
-
-            if not tm:
-                return {
-                    "match_id": None,
-                    "status": "group_finished"
-                }
-
-            # ==========================================
-            # Hent sport
-            # ==========================================
-            cur.execute("""
-                SELECT Sport
-                FROM Tournaments
-                WHERE ID = %s
-                LIMIT 1
-            """, (tournament_id,))
-
-            tournament = cur.fetchone()
-
-            if not tournament:
-                return {
-                    "match_id": None,
-                    "status": "tournament_missing"
-                }
-
-            match_type_id = tournament["Sport"]
-
-            # ==========================================
-            # Opret MatchHeader
-            # ==========================================
-            cur.execute("""
-                INSERT INTO MatchHeader
-                (
-                    MatchTypeID,
-                    MatchGameModeID,
-                    PublicToken,
-                    TournamentID,
-                    Status,
-                    StartedAt,
-                    Timestamp
-                )
-                VALUES
-                (
-                    %s,
-                    2,
-                    %s,
-                    %s,
-                    'Live',
-                    NOW(),
-                    NOW()
-                )
-            """, (
-                match_type_id,
-                token,
-                tournament_id
-            ))
-
-            match_id = cur.lastrowid
-
-            # hjemmehold
-            player_no = 1
-
-            cur.execute("""
-                SELECT PlayerID
-                FROM TournamentTeamPlayers
-                WHERE TournamentTeamID = %s
-                ORDER BY Position
-            """, (tm["HomeTeamID"],))
-
-            for p in cur.fetchall():
-                cur.execute("""
-                    INSERT INTO MatchPlayers
-                    (
-                        MatchID,
-                        PlayerID,
-                        PlayerNumber,
-                        Timestamp
-                    )
-                    VALUES
-                    (
-                        %s,
-                        %s,
-                        %s,
-                        NOW()
-                    )
-                """, (
-                    match_id,
-                    p["PlayerID"],
-                    player_no
-                ))
-                player_no += 1
-
-            # udehold
-            cur.execute("""
-                SELECT PlayerID
-                FROM TournamentTeamPlayers
-                WHERE TournamentTeamID = %s
-                ORDER BY Position
-            """, (tm["AwayTeamID"],))
-
-            for p in cur.fetchall():
-                cur.execute("""
-                    INSERT INTO MatchPlayers
-                    (
-                        MatchID,
-                        PlayerID,
-                        PlayerNumber,
-                        Timestamp
-                    )
-                    VALUES
-                    (
-                        %s,
-                        %s,
-                        %s,
-                        NOW()
-                    )
-                """, (
-                    match_id,
-                    p["PlayerID"],
-                    player_no
-                ))
-                player_no += 1
-
-            cur.execute("""
-                UPDATE TournamentMatches
-                SET MatchID = %s
-                WHERE ID = %s
-            """, (
-                match_id,
-                tm["ID"]
-            ))
-
-            conn.commit()
-
-            return {
-                "match_id": match_id,
-                "status": "Live",
-                "auto_created": True
-            }
-
-        # ==========================================
-        # ALMINDELIGE KAMPE
-        # ==========================================
-        cur.execute("""
-            SELECT
-                ID,
-                Status
+            SELECT ID, Status
             FROM MatchHeader
             WHERE PublicToken = %s
-            AND TournamentID IS NULL
-            AND Status IN (
-                'Live',
-                'FinishedPending',
-                'SystemPaused'
-            )
+              AND Status IN (
+                  'Live',
+                  'FinishedPending',
+                  'SystemPaused'
+              )
             ORDER BY ID DESC
             LIMIT 1
         """, (token,))
 
         match = cur.fetchone()
-
-
-
 
         if match:
             return {
@@ -1459,29 +1241,56 @@ def get_live_match(token: str):
                 "setup_active": False
             }
 
+        # If no match exists, check whether the QR setup is still active.
         cur.execute("""
-            SELECT Active
-            FROM LiveSetup
-            WHERE Token = %s
+            SELECT
+                ls.Active,
+                lss.UpdatedAt,
+                CASE
+                    WHEN lss.UpdatedAt IS NULL
+                      OR lss.UpdatedAt < NOW() - INTERVAL 2 MINUTE
+                    THEN 1
+                    ELSE 0
+                END AS IsExpired
+            FROM LiveSetup ls
+            LEFT JOIN LiveSetupState lss
+                ON lss.Token = ls.Token
+            WHERE ls.Token = %s
             LIMIT 1
         """, (token,))
 
         setup = cur.fetchone()
 
+        setup_active = bool(
+            setup
+            and setup["Active"]
+            and not setup["IsExpired"]
+        )
+
+        if setup and setup["Active"] and not setup_active:
+            cur.execute("""
+                UPDATE LiveSetup
+                SET Active = FALSE,
+                    UpdatedAt = NOW()
+                WHERE Token = %s
+            """, (token,))
+
+            cur.execute("""
+                DELETE FROM LiveSetupState
+                WHERE Token = %s
+            """, (token,))
+
+            conn.commit()
+
         return {
             "match_id": None,
             "status": None,
-            "setup_active": bool(
-                setup and setup["Active"]
-            )
+            "setup_active": setup_active
         }
-    
 
     except Exception as e:
         conn.rollback()
-        return {
-            "error": str(e)
-        }
+        return {"error": str(e)}
 
     finally:
         conn.close()
