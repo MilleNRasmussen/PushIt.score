@@ -1459,22 +1459,65 @@ def get_live_match(token: str):
                 "setup_active": False
             }
 
+        
         cur.execute("""
-            SELECT Active
-            FROM LiveSetup
-            WHERE Token = %s
+            SELECT
+                ls.Active,
+                lss.UpdatedAt,
+                CASE
+                    WHEN lss.UpdatedAt IS NULL
+                      OR lss.UpdatedAt < NOW() - INTERVAL 2 MINUTE
+                    THEN 1
+                    ELSE 0
+                 END AS IsExpired
+            FROM LiveSetup ls
+            LEFT JOIN LiveSetupState lss
+            ON lss.Token = ls.Token
+            WHERE ls.Token = %s
             LIMIT 1
-        """, (token,))
+         """, (token,))
 
-        setup = cur.fetchone()
+         setup = cur.fetchone()
 
-        return {
-            "match_id": None,
-            "status": None,
-            "setup_active": bool(
-                setup and setup["Active"]
-            )
-        }
+setup_active = bool(
+    setup
+    and setup["Active"]
+    and not setup["IsExpired"]
+)
+
+if setup and setup["Active"] and not setup_active:
+    cur.execute("""
+        UPDATE LiveSetup
+        SET Active = FALSE,
+            UpdatedAt = NOW()
+        WHERE Token = %s
+    """, (token,))
+
+    cur.execute("""
+        DELETE FROM LiveSetupState
+        WHERE Token = %s
+    """, (token,))
+
+    conn.commit()
+
+return {
+    "match_id": None,
+    "status": None,
+    "setup_active": setup_active
+}
+
+
+
+
+
+
+
+
+
+
+
+    
+
     
 
     except Exception as e:
