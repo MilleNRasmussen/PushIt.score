@@ -1475,14 +1475,14 @@ def get_live_match(token: str):
             ON lss.Token = ls.Token
             WHERE ls.Token = %s
             LIMIT 1
-         """, (token,))
+        """, (token,))
 
-         setup = cur.fetchone()
+        setup = cur.fetchone()
 
-setup_active = bool(
-    setup
-    and setup["Active"]
-    and not setup["IsExpired"]
+        setup_active = bool(
+        setup
+        and setup["Active"]
+        and not setup["IsExpired"]
 )
 
 if setup and setup["Active"] and not setup_active:
