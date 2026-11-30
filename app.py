@@ -1090,17 +1090,30 @@ def get_live_setup_state(token: str):
     try:
         cur.execute("""
             SELECT
-                State,
-                UpdatedAt,
+                lss.State,
+                ls.UpdatedAt,
                 CASE
-                    WHEN UpdatedAt < NOW() - INTERVAL 2 MINUTE
+                    WHEN ls.UpdatedAt < NOW() - INTERVAL 2 MINUTE
                     THEN 1
                     ELSE 0
                 END AS IsExpired
-            FROM LiveSetupState
-            WHERE Token = %s
+            FROM LiveSetupState lss
+            JOIN LiveSetup ls
+            ON ls.Token = lss.Token
+            WHERE lss.Token = %s
             LIMIT 1
         """, (token,))
+
+
+
+
+
+
+
+
+
+
+        
 
         row = cur.fetchone()
 
@@ -1247,8 +1260,7 @@ def get_live_match(token: str):
                 ls.Active,
                 lss.UpdatedAt,
                 CASE
-                    WHEN lss.UpdatedAt IS NULL
-                      OR lss.UpdatedAt < NOW() - INTERVAL 2 MINUTE
+                    WHEN ls.UpdatedAt < NOW() - INTERVAL 2 MINUTE
                     THEN 1
                     ELSE 0
                 END AS IsExpired
