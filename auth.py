@@ -1,6 +1,7 @@
 import os
 import pymysql
 
+
 from fastapi import APIRouter
 
 auth_router = APIRouter(
