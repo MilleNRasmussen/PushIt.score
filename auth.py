@@ -21,3 +21,9 @@ def get_auth_conn():
         autocommit=False
     )
 
+@auth_router.get("/status")
+def auth_status():
+    return {
+        "status": "ok",
+        "message": "Authentication router is working"
+    }
