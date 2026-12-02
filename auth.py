@@ -173,3 +173,17 @@ def verify_otp(otp: str, stored_hash: str):
         calculated_hash,
         stored_hash
     )
+
+
+
+@auth_router.get("/test-otp")
+def test_otp():
+    otp = generate_otp()
+    otp_hash = hash_otp(otp)
+
+    return {
+        "otp": otp,
+        "hash_created": bool(otp_hash),
+        "correct_code_works": verify_otp(otp, otp_hash),
+        "wrong_code_fails": not verify_otp("000000" if otp != "000000" else "000001", otp_hash)
+    }
