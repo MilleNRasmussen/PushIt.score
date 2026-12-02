@@ -246,3 +246,27 @@ def create_login_otp(user_account_id: int, user_email_id: int):
         if conn:
             conn.close()
 
+
+
+
+def send_login_otp(user_account_id: int, user_email_id: int, email_address: str):
+    otp = create_login_otp(user_account_id, user_email_id)
+
+    resend.api_key = os.getenv("RESEND_API_KEY")
+
+    params = {
+        "from": "PushIT <login@mail.pushit.games>",
+        "to": [email_address],
+        "subject": "Din PushIT login-kode",
+        "html": f"""
+            <div style="font-family: Arial, sans-serif;">
+                <h2>Din PushIT login-kode</h2>
+                <p>Brug denne kode til at logge ind:</p>
+                <h1 style="letter-spacing: 8px;">{otp}</h1>
+                <p>Koden udløber om 5 minutter.</p>
+                <p>Hvis du ikke har bedt om en kode, kan du ignorere denne mail.</p>
+            </div>
+        """
+    }
+
+    return resend.Emails.send(params)
