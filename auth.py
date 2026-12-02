@@ -174,5 +174,75 @@ def verify_otp(otp: str, stored_hash: str):
         stored_hash
     )
 
+def create_login_otp(user_account_id: int, user_email_id: int):
+    otp = generate_otp()
+    otp_hash = hash_otp(otp)
 
+    conn = None
+
+    try:
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+
+            # Kontrollér at mailen tilhører kontoen og er verificeret
+            cur.execute("""
+                SELECT ID
+                FROM UserEmails
+                WHERE ID = %s
+                  AND UserAccountID = %s
+                  AND IsVerified = TRUE
+            """, (user_email_id, user_account_id))
+
+            email = cur.fetchone()
+
+            if not email:
+                raise ValueError(
+                    "Verified email not found for this account"
+                )
+
+            # Ugyldiggør tidligere aktive login-koder
+            cur.execute("""
+                UPDATE LoginOTP
+                SET UsedAt = UTC_TIMESTAMP()
+                WHERE UserAccountID = %s
+                  AND UserEmailID = %s
+                  AND Purpose = 'LOGIN'
+                  AND UsedAt IS NULL
+            """, (user_account_id, user_email_id))
+
+            # Gem den nye OTP
+            cur.execute("""
+                INSERT INTO LoginOTP (
+                    UserAccountID,
+                    UserEmailID,
+                    OTPHash,
+                    Purpose,
+                    ExpiresAt
+                )
+                VALUES (
+                    %s,
+                    %s,
+                    %s,
+                    'LOGIN',
+                    DATE_ADD(UTC_TIMESTAMP(), INTERVAL 5 MINUTE)
+                )
+            """, (
+                user_account_id,
+                user_email_id,
+                otp_hash
+            ))
+
+        conn.commit()
+
+        return otp
+
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+
+    finally:
+        if conn:
+            conn.close()
 
