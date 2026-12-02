@@ -92,6 +92,10 @@ def verify_otp(otp: str, stored_hash: str):
     )
 
 
+
+
+
+
 def create_login_otp(user_account_id: int, user_email_id: int):
     otp = generate_otp()
     otp_hash = hash_otp(otp)
@@ -102,8 +106,6 @@ def create_login_otp(user_account_id: int, user_email_id: int):
         conn = get_auth_conn()
 
         with conn.cursor() as cur:
-
-            # Kontrollér mail og lås rækken under transaktionen
             cur.execute("""
                 SELECT ID
                 FROM UserEmails
@@ -113,64 +115,30 @@ def create_login_otp(user_account_id: int, user_email_id: int):
                 FOR UPDATE
             """, (user_email_id, user_account_id))
 
-            email = cur.fetchone()
-
-            if not email:
+            if not cur.fetchone():
                 raise ValueError("Verified email not found")
 
-            # Maks. én kode pr. 60 sekunder
-            cur.execute("""
-                SELECT COUNT(*) AS Total
-                FROM LoginOTP
-                WHERE UserEmailID = %s
-                  AND Purpose = 'LOGIN'
-                  AND CreatedAt >= DATE_SUB(
-                      UTC_TIMESTAMP(), INTERVAL 60 SECOND
-                  )
-            """, (user_email_id,))
+            limits = [
+                (60, 1),
+                (15 * 60, 3),
+                (60 * 60, 10)
+            ]
 
-            if cur.fetchone()["Total"] >= 1:
-                raise ValueError("Please wait before requesting another code")
+            for seconds, maximum in limits:
+                cur.execute("""
+                    SELECT COUNT(*) AS Total
+                    FROM LoginOTP
+                    WHERE UserEmailID = %s
+                      AND Purpose = 'LOGIN'
+                      AND CreatedAt >= DATE_SUB(
+                          UTC_TIMESTAMP(),
+                          INTERVAL %s SECOND
+                      )
+                """, (user_email_id, seconds))
 
-            # Maks. 3 koder på 15 minutter
-            cur.execute("""
-                SELECT COUNT(*) AS Total
-                FROM LoginOTP
-                WHERE UserEmailID = %s
-                  AND Purpose = 'LOGIN'
-                  AND CreatedAt >= DATE_SUB(
-                      UTC_TIMESTAMP(), INTERVAL 15 MINUTE
-                  )
-            """, (user_email_id,))
+                if cur.fetchone()["Total"] >= maximum:
+                    raise ValueError("OTP request limit reached")
 
-            if cur.fetchone()["Total"] >= 3:
-                raise ValueError("OTP limit reached")
-
-            # Maks. 10 koder på én time
-            cur.execute("""
-                SELECT COUNT(*) AS Total
-                FROM LoginOTP
-                WHERE UserEmailID = %s
-                  AND Purpose = 'LOGIN'
-                  AND CreatedAt >= DATE_SUB(
-                      UTC_TIMESTAMP(), INTERVAL 1 HOUR
-                  )
-            """, (user_email_id,))
-
-            if cur.fetchone()["Total"] >= 10:
-                raise ValueError("Hourly OTP limit reached")
-
-            # Ugyldiggør tidligere aktive login-koder
-            cur.execute("""
-                UPDATE LoginOTP
-                SET UsedAt = UTC_TIMESTAMP()
-                WHERE UserAccountID = %s
-                  AND UserEmailID = %s
-                  AND Purpose = 'LOGIN'
-                  AND UsedAt IS NULL
-            """, (user_account_id, user_email_id))
-
-            # Opret ny kode med 5 minutters gyldighed
             cur.execute("""
                 INSERT INTO LoginOTP (
                     UserAccountID,
@@ -180,20 +148,15 @@ def create_login_otp(user_account_id: int, user_email_id: int):
                     ExpiresAt
                 )
                 VALUES (
-                    %s,
-                    %s,
-                    %s,
-                    'LOGIN',
+                    %s, %s, %s, 'LOGIN',
                     DATE_ADD(UTC_TIMESTAMP(), INTERVAL 5 MINUTE)
                 )
-            """, (
-                user_account_id,
-                user_email_id,
-                otp_hash
-            ))
+            """, (user_account_id, user_email_id, otp_hash))
+
+            otp_id = cur.lastrowid
 
         conn.commit()
-        return otp
+        return otp, otp_id
 
     except Exception:
         if conn:
@@ -208,27 +171,103 @@ def create_login_otp(user_account_id: int, user_email_id: int):
 
 
 
-def send_login_otp(user_account_id: int, user_email_id: int, email_address: str):
-    otp = create_login_otp(user_account_id, user_email_id)
 
-    resend.api_key = os.getenv("RESEND_API_KEY")
+def send_login_otp(user_account_id: int, user_email_id: int):
+    api_key = os.getenv("RESEND_API_KEY")
 
-    params = {
-        "from": "PushIT <login@mail.pushit.games>",
-        "to": [email_address],
-        "subject": "Din PushIT login-kode",
-        "html": f"""
-            <div style="font-family: Arial, sans-serif;">
-                <h2>Din PushIT login-kode</h2>
-                <p>Brug denne kode til at logge ind:</p>
-                <h1 style="letter-spacing: 8px;">{otp}</h1>
-                <p>Koden udløber om 5 minutter.</p>
-                <p>Hvis du ikke har bedt om en kode, kan du ignorere denne mail.</p>
-            </div>
-        """
-    }
+    if not api_key:
+        raise RuntimeError("RESEND_API_KEY is missing")
 
-    return resend.Emails.send(params)
+    conn = None
+
+    try:
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT Email
+                FROM UserEmails
+                WHERE ID = %s
+                  AND UserAccountID = %s
+                  AND IsVerified = TRUE
+            """, (user_email_id, user_account_id))
+
+            email_record = cur.fetchone()
+
+        if not email_record:
+            raise ValueError("Verified email not found")
+
+        email_address = email_record["Email"]
+
+    finally:
+        if conn:
+            conn.close()
+
+    otp, otp_id = create_login_otp(
+        user_account_id,
+        user_email_id
+    )
+
+    try:
+        resend.api_key = api_key
+
+        result = resend.Emails.send({
+            "from": "PushIT <login@mail.pushit.games>",
+            "to": [email_address],
+            "subject": "Din PushIT login-kode",
+            "html": f"""
+                <div style="font-family: Arial, sans-serif;">
+                    <h2>Din PushIT login-kode</h2>
+                    <p>Brug denne kode til at logge ind:</p>
+                    <h1 style="letter-spacing: 8px;">{otp}</h1>
+                    <p>Koden udløber om 5 minutter.</p>
+                    <p>Hvis du ikke har bedt om en kode,
+                    kan du ignorere denne mail.</p>
+                </div>
+            """
+        })
+
+        # Først når mailen er accepteret, ugyldiggøres gamle koder
+        conn = get_auth_conn()
+
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    UPDATE LoginOTP
+                    SET UsedAt = UTC_TIMESTAMP()
+                    WHERE UserAccountID = %s
+                      AND UserEmailID = %s
+                      AND Purpose = 'LOGIN'
+                      AND UsedAt IS NULL
+                      AND ID != %s
+                """, (user_account_id, user_email_id, otp_id))
+
+            conn.commit()
+
+        finally:
+            conn.close()
+
+        return result
+
+    except Exception:
+        conn = get_auth_conn()
+
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    UPDATE LoginOTP
+                    SET UsedAt = UTC_TIMESTAMP()
+                    WHERE ID = %s
+                """, (otp_id,))
+
+            conn.commit()
+
+        finally:
+            conn.close()
+
+        raise
+
+
 
 
 
