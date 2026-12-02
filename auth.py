@@ -312,3 +312,75 @@ def send_login_otp(user_account_id: int, user_email_id: int, email_address: str)
     }
 
     return resend.Emails.send(params)
+
+
+
+
+
+def verify_login_otp(
+    user_account_id: int,
+    user_email_id: int,
+    otp: str
+):
+    conn = None
+
+    try:
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+
+            cur.execute("""
+                SELECT ID, OTPHash, Attempts,
+                       ExpiresAt > UTC_TIMESTAMP() AS IsValidTime
+                FROM LoginOTP
+                WHERE UserAccountID = %s
+                  AND UserEmailID = %s
+                  AND Purpose = 'LOGIN'
+                  AND UsedAt IS NULL
+                ORDER BY CreatedAt DESC
+                LIMIT 1
+                FOR UPDATE
+            """, (user_account_id, user_email_id))
+
+            record = cur.fetchone()
+
+            if not record:
+                conn.commit()
+                return False
+
+            if not record["IsValidTime"] or record["Attempts"] >= 5:
+                cur.execute("""
+                    UPDATE LoginOTP
+                    SET UsedAt = UTC_TIMESTAMP()
+                    WHERE ID = %s
+                """, (record["ID"],))
+
+                conn.commit()
+                return False
+
+            cur.execute("""
+                UPDATE LoginOTP
+                SET Attempts = Attempts + 1
+                WHERE ID = %s
+            """, (record["ID"],))
+
+            is_correct = verify_otp(otp, record["OTPHash"])
+
+            if is_correct:
+                cur.execute("""
+                    UPDATE LoginOTP
+                    SET UsedAt = UTC_TIMESTAMP()
+                    WHERE ID = %s
+                """, (record["ID"],))
+
+            conn.commit()
+            return is_correct
+
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+
+    finally:
+        if conn:
+            conn.close()
