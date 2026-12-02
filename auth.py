@@ -33,53 +33,7 @@ def auth_status():
     }
 
 
-@auth_router.get("/account/{user_id}")
-def get_account_status(user_id: int):
-    conn = None
 
-    try:
-        conn = get_auth_conn()
-
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT
-                    u.ID,
-                    u.Navn,
-                    a.ID AS AccountID,
-                    a.IsActive
-                FROM Users u
-                LEFT JOIN UserAccounts a
-                    ON a.UserID = u.ID
-                WHERE u.ID = %s
-            """, (user_id,))
-
-            user = cur.fetchone()
-
-        if not user:
-            raise HTTPException(
-                status_code=404,
-                detail="User not found"
-            )
-
-        return {
-            "user_id": user["ID"],
-            "name": user["Navn"],
-            "has_account": user["AccountID"] is not None,
-            "account_active": user["IsActive"]
-        }
-
-    except HTTPException:
-        raise
-
-    except Exception:
-        raise HTTPException(
-            status_code=500,
-            detail="Could not retrieve account status"
-        )
-
-    finally:
-        if conn:
-            conn.close()
 
 @auth_router.get("/db-status")
 def auth_db_status():
@@ -109,44 +63,7 @@ def auth_db_status():
 
 
 
-@auth_router.post("/test-email")
-def test_email():
-    try:
-        if not os.getenv("RESEND_API_KEY"):
-            raise HTTPException(
-                status_code=500,
-                detail="RESEND_API_KEY is missing"
-            )
 
-        resend.api_key = os.getenv("RESEND_API_KEY")
-
-        params = {
-            "from": "PushIT <login@mail.pushit.games>",
-            "to": ["clauslinefrederikmille@gmail.com"],
-            "subject": "PushIT - Test af mailafsendelse",
-            "html": """
-                <h2>PushIT mailtest</h2>
-                <p>Hvis du modtager denne mail, fungerer forbindelsen
-                mellem PushIT, Railway og Resend.</p>
-            """
-        }
-
-        email = resend.Emails.send(params)
-
-        return {
-            "status": "ok",
-            "message": "Test email sent",
-            "email_id": email["id"]
-        }
-
-    except HTTPException:
-        raise
-
-    except Exception:
-        raise HTTPException(
-            status_code=500,
-            detail="Could not send test email"
-        )
 
 
 def generate_otp():
