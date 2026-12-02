@@ -2,7 +2,7 @@ import os
 import pymysql
 
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
 auth_router = APIRouter(
     prefix="/auth",
@@ -27,3 +27,32 @@ def auth_status():
         "status": "ok",
         "message": "Authentication router is working"
     }
+
+
+
+
+@auth_router.get("/db-status")
+def auth_db_status():
+    conn = None
+
+    try:
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
+            cur.fetchone()
+
+        return {
+            "status": "ok",
+            "message": "Authentication database connection is working"
+        }
+
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication database connection failed"
+        )
+
+    finally:
+        if conn:
+            conn.close()
