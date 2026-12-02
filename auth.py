@@ -174,6 +174,7 @@ def verify_otp(otp: str, stored_hash: str):
         stored_hash
     )
 
+
 def create_login_otp(user_account_id: int, user_email_id: int):
     otp = generate_otp()
     otp_hash = hash_otp(otp)
@@ -185,21 +186,62 @@ def create_login_otp(user_account_id: int, user_email_id: int):
 
         with conn.cursor() as cur:
 
-            # Kontrollér at mailen tilhører kontoen og er verificeret
+            # Kontrollér mail og lås rækken under transaktionen
             cur.execute("""
                 SELECT ID
                 FROM UserEmails
                 WHERE ID = %s
                   AND UserAccountID = %s
                   AND IsVerified = TRUE
+                FOR UPDATE
             """, (user_email_id, user_account_id))
 
             email = cur.fetchone()
 
             if not email:
-                raise ValueError(
-                    "Verified email not found for this account"
-                )
+                raise ValueError("Verified email not found")
+
+            # Maks. én kode pr. 60 sekunder
+            cur.execute("""
+                SELECT COUNT(*) AS Total
+                FROM LoginOTP
+                WHERE UserEmailID = %s
+                  AND Purpose = 'LOGIN'
+                  AND CreatedAt >= DATE_SUB(
+                      UTC_TIMESTAMP(), INTERVAL 60 SECOND
+                  )
+            """, (user_email_id,))
+
+            if cur.fetchone()["Total"] >= 1:
+                raise ValueError("Please wait before requesting another code")
+
+            # Maks. 3 koder på 15 minutter
+            cur.execute("""
+                SELECT COUNT(*) AS Total
+                FROM LoginOTP
+                WHERE UserEmailID = %s
+                  AND Purpose = 'LOGIN'
+                  AND CreatedAt >= DATE_SUB(
+                      UTC_TIMESTAMP(), INTERVAL 15 MINUTE
+                  )
+            """, (user_email_id,))
+
+            if cur.fetchone()["Total"] >= 3:
+                raise ValueError("OTP limit reached")
+
+            # Maks. 10 koder på én time
+            cur.execute("""
+                SELECT COUNT(*) AS Total
+                FROM LoginOTP
+                WHERE UserEmailID = %s
+                  AND Purpose = 'LOGIN'
+                  AND CreatedAt >= DATE_SUB(
+                      UTC_TIMESTAMP(), INTERVAL 1 HOUR
+                  )
+            """, (user_email_id,))
+
+            if cur.fetchone()["Total"] >= 10:
+                raise ValueError("Hourly OTP limit reached")
 
             # Ugyldiggør tidligere aktive login-koder
             cur.execute("""
@@ -211,7 +253,7 @@ def create_login_otp(user_account_id: int, user_email_id: int):
                   AND UsedAt IS NULL
             """, (user_account_id, user_email_id))
 
-            # Gem den nye OTP
+            # Opret ny kode med 5 minutters gyldighed
             cur.execute("""
                 INSERT INTO LoginOTP (
                     UserAccountID,
@@ -234,7 +276,6 @@ def create_login_otp(user_account_id: int, user_email_id: int):
             ))
 
         conn.commit()
-
         return otp
 
     except Exception:
@@ -245,6 +286,7 @@ def create_login_otp(user_account_id: int, user_email_id: int):
     finally:
         if conn:
             conn.close()
+
 
 
 
