@@ -147,3 +147,29 @@ def test_email():
             status_code=500,
             detail="Could not send test email"
         )
+
+
+def generate_otp():
+    return f"{secrets.randbelow(1_000_000):06d}"
+
+
+def hash_otp(otp: str):
+    secret = os.getenv("OTP_SECRET")
+
+    if not secret:
+        raise RuntimeError("OTP_SECRET is missing")
+
+    return hmac.new(
+        secret.encode("utf-8"),
+        otp.encode("utf-8"),
+        hashlib.sha256
+    ).hexdigest()
+
+
+def verify_otp(otp: str, stored_hash: str):
+    calculated_hash = hash_otp(otp)
+
+    return hmac.compare_digest(
+        calculated_hash,
+        stored_hash
+    )
