@@ -1,5 +1,6 @@
 import os
 import pymysql
+import resend
 
 
 from fastapi import APIRouter, HTTPException
@@ -102,3 +103,44 @@ def auth_db_status():
     finally:
         if conn:
             conn.close()
+
+
+
+@auth_router.post("/test-email")
+def test_email():
+    try:
+        if not os.getenv("RESEND_API_KEY"):
+            raise HTTPException(
+                status_code=500,
+                detail="RESEND_API_KEY is missing"
+            )
+
+        resend.api_key = os.getenv("RESEND_API_KEY")
+
+        params = {
+            "from": "PushIT <login@mail.pushit.games>",
+            "to": ["clauslinefrederikmille@gmail.com"],
+            "subject": "PushIT - Test af mailafsendelse",
+            "html": """
+                <h2>PushIT mailtest</h2>
+                <p>Hvis du modtager denne mail, fungerer forbindelsen
+                mellem PushIT, Railway og Resend.</p>
+            """
+        }
+
+        email = resend.Emails.send(params)
+
+        return {
+            "status": "ok",
+            "message": "Test email sent",
+            "email_id": email["id"]
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="Could not send test email"
+        )
