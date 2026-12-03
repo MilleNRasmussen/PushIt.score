@@ -602,6 +602,9 @@ async def create_match(data: MatchCreate):
             """, (match_id, player_id, player_number))
             player_number += 1
 
+
+        
+        
         conn.commit()
         return {"match_id": match_id}
 
