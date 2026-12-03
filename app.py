@@ -497,7 +497,33 @@ def check_unfinished_matches(data: MatchPlayersCheck):
         conn.close()
 
 
+def send_match_notification(match_id, player_names):
+    try:
+        api_key = os.getenv("RESEND_API_KEY")
 
+        if not api_key:
+            raise RuntimeError("RESEND_API_KEY is missing")
+
+        resend.api_key = api_key
+
+        players_html = "".join(
+            f"<li>{name}</li>" for name in player_names
+        )
+
+        resend.Emails.send({
+            "from": "PushIT <kampe@pushit.games>",
+            "to": ["clauslinefrederikmille@gmail.com"],
+            "subject": f"Ny kamp startet – Match #{match_id}",
+            "html": f"""
+                <h2>Ny kamp startet på PushIT</h2>
+                <p><strong>Kamp-ID:</strong> {match_id}</p>
+                <p><strong>Spillere:</strong></p>
+                <ul>{players_html}</ul>
+            """
+        })
+
+    except Exception as e:
+        print(f"Match notification failed: {e}")
 
 
 # ---------- CREATE MATCH ----------
