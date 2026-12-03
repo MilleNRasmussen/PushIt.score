@@ -1,5 +1,6 @@
 import os 
 import pymysql
+import resend
 import json
 import asyncio
 import time
