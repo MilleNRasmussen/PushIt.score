@@ -606,6 +606,10 @@ async def create_match(data: MatchCreate):
         
         
         conn.commit()
+
+        # Send mail om ny kamp – må ikke påvirke kampoprettelsen
+        send_match_notification(match_id, [])
+        
         return {"match_id": match_id}
 
     except Exception as e:
