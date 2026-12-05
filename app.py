@@ -593,16 +593,37 @@ async def create_match(data: MatchCreate):
             conn.rollback()
             return {"error": "Match blev ikke oprettet"}
 
-        # 🔥 indsæt spillere
+ 
+        # 🔥 indsæt spillere inkl. snapshot af ButtonID
         player_number = 1
         for player_id in data.players:
             cur.execute("""
                 INSERT INTO MatchPlayers (MatchID, PlayerID, PlayerNumber, ButtonID, Timestamp)
-                VALUES (%s, %s, %s,ButtonID, NOW())
-            """, (match_id, player_id, player_number))
+                SELECT
+                    %s,
+                    ID,
+                    %s,
+                    ButtonID,
+                    NOW()
+                FROM Users
+                WHERE ID = %s
+            """, (match_id, player_number, player_id))
+
+            if cur.rowcount != 1:
+                raise Exception(f"Kunne ikke indsætte spiller {player_id} i MatchPlayers")
+
             player_number += 1
 
 
+
+
+
+
+
+
+
+
+        
         
         
         conn.commit()
