@@ -2009,7 +2009,8 @@ def recent_matches(player_id: int = None):
                 SELECT DISTINCT
                     mh.ID,
                     mh.MatchTypeID,
-                    mh.Status
+                    mh.Status,
+                    mh.IsCompleted
                 FROM MatchHeader mh
                 JOIN MatchPlayers mp
                     ON mp.MatchID = mh.ID
@@ -2021,7 +2022,8 @@ def recent_matches(player_id: int = None):
                 SELECT
                     ID,
                     MatchTypeID,
-                    Status
+                    Status,
+                    IsCompleted
                 FROM MatchHeader
                 WHERE Status = 'Closed'
                 ORDER BY ID DESC
@@ -2214,7 +2216,8 @@ def recent_matches(player_id: int = None):
                 "sets": sets_formatted,
                 "playedAt": last.get("Timestamp") or "",
                 "matchTypeId": match_type_id,
-                "status": m["Status"]
+                "status": m["Status"],
+                "isCompleted": m["IsCompleted"]
             })
 
         return result
