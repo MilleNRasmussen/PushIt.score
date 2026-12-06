@@ -20,6 +20,11 @@ class AccountActivationRequest(BaseModel):
     email: EmailStr
 
 
+class VerifyActivationRequest(BaseModel):
+    activation_session_id: int
+    otp: str
+
+
 def get_auth_conn():
     return pymysql.connect(
         host=os.getenv("MYSQLHOST"),
@@ -99,6 +104,262 @@ def verify_otp(otp: str, stored_hash: str):
 
 
 
+
+
+def create_user_session(user_account_id: int):
+    # Generér et sikkert session-token
+    token = secrets.token_urlsafe(48)
+
+    # Gem kun hash i databasen
+    token_hash = hashlib.sha256(
+        token.encode("utf-8")
+    ).hexdigest()
+
+    conn = None
+
+    try:
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO UserSessions (
+                    UserAccountID,
+                    TokenHash,
+                    ExpiresAt
+                )
+                VALUES (
+                    %s,
+                    %s,
+                    DATE_ADD(UTC_TIMESTAMP(), INTERVAL 30 DAY)
+                )
+            """, (user_account_id, token_hash))
+
+        conn.commit()
+
+        return token
+
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+
+    finally:
+        if conn:
+            conn.close()
+
+
+
+
+
+
+@auth_router.post("/activate/verify")
+def verify_account_activation(data: VerifyActivationRequest):
+    conn = None
+
+    try:
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+            # Find aktiveringsforløbet
+            cur.execute("""
+                SELECT
+                    s.ID,
+                    s.UserAccountID,
+                    s.UserEmailID,
+                    s.ActivationCodeID
+                FROM UserActivationSessions s
+                WHERE s.ID = %s
+                  AND s.CompletedAt IS NULL
+                  AND s.ExpiresAt > UTC_TIMESTAMP()
+                FOR UPDATE
+            """, (data.activation_session_id,))
+
+            session = cur.fetchone()
+
+            if not session:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Activation session expired or invalid"
+                )
+
+            # Find seneste ubrugte OTP
+            cur.execute("""
+                SELECT ID, OTPHash, Attempts,
+                       ExpiresAt > UTC_TIMESTAMP() AS IsValidTime
+                FROM LoginOTP
+                WHERE UserAccountID = %s
+                  AND UserEmailID = %s
+                  AND Purpose = 'VERIFY_EMAIL'
+                  AND UsedAt IS NULL
+                ORDER BY CreatedAt DESC
+                LIMIT 1
+                FOR UPDATE
+            """, (
+                session["UserAccountID"],
+                session["UserEmailID"]
+            ))
+
+            otp_record = cur.fetchone()
+
+            if (
+                not otp_record
+                or not otp_record["IsValidTime"]
+                or otp_record["Attempts"] >= 5
+            ):
+                if otp_record:
+                    cur.execute("""
+                        UPDATE LoginOTP
+                        SET UsedAt = UTC_TIMESTAMP()
+                        WHERE ID = %s
+                    """, (otp_record["ID"],))
+
+                conn.commit()
+
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid or expired verification code"
+                )
+
+            # Tæl forsøget
+            cur.execute("""
+                UPDATE LoginOTP
+                SET Attempts = Attempts + 1
+                WHERE ID = %s
+            """, (otp_record["ID"],))
+
+            if not verify_otp(data.otp, otp_record["OTPHash"]):
+                conn.commit()
+
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid verification code"
+                )
+
+            # Kontrollér aktiveringskoden
+            cur.execute("""
+                SELECT ID
+                FROM UserActivationCodes
+                WHERE ID = %s
+                  AND UserAccountID = %s
+                  AND UsedAt IS NULL
+                  AND ExpiresAt > UTC_TIMESTAMP()
+                FOR UPDATE
+            """, (
+                session["ActivationCodeID"],
+                session["UserAccountID"]
+            ))
+
+            if not cur.fetchone():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Activation code is no longer valid"
+                )
+
+            # Bekræft e-mail
+            cur.execute("""
+                UPDATE UserEmails
+                SET IsVerified = TRUE,
+                    VerifiedAt = UTC_TIMESTAMP()
+                WHERE ID = %s
+                  AND UserAccountID = %s
+                  AND IsVerified = FALSE
+            """, (
+                session["UserEmailID"],
+                session["UserAccountID"]
+            ))
+
+            if cur.rowcount != 1:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Email could not be verified"
+                )
+
+            # Forbrug OTP
+            cur.execute("""
+                UPDATE LoginOTP
+                SET UsedAt = UTC_TIMESTAMP()
+                WHERE ID = %s
+            """, (otp_record["ID"],))
+
+            # Forbrug aktiveringskode
+            cur.execute("""
+                UPDATE UserActivationCodes
+                SET UsedAt = UTC_TIMESTAMP()
+                WHERE ID = %s
+            """, (session["ActivationCodeID"],))
+
+            # Afslut aktiveringsforløb
+            cur.execute("""
+                UPDATE UserActivationSessions
+                SET CompletedAt = UTC_TIMESTAMP()
+                WHERE ID = %s
+            """, (session["ID"],))
+
+            # Find eksisterende spiller-ID
+            cur.execute("""
+                SELECT UserID
+                FROM UserAccounts
+                WHERE ID = %s
+            """, (session["UserAccountID"],))
+
+            account = cur.fetchone()
+
+            if not account:
+                raise HTTPException(
+                    status_code=400,
+                    detail="User account not found"
+                )
+
+            # Opret session-token
+            token = secrets.token_urlsafe(48)
+
+            token_hash = hashlib.sha256(
+                token.encode("utf-8")
+            ).hexdigest()
+
+            cur.execute("""
+                INSERT INTO UserSessions (
+                    UserAccountID,
+                    TokenHash,
+                    ExpiresAt
+                )
+                VALUES (
+                    %s,
+                    %s,
+                    DATE_ADD(UTC_TIMESTAMP(), INTERVAL 30 DAY)
+                )
+            """, (
+                session["UserAccountID"],
+                token_hash
+            ))
+
+        conn.commit()
+
+        return {
+            "status": "ok",
+            "message": "Account activated",
+            "user_id": account["UserID"],
+            "access_token": token,
+            "token_type": "bearer",
+            "expires_in": 2592000
+        }
+
+    except HTTPException:
+        if conn:
+            conn.rollback()
+        raise
+
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Account activation failed"
+        )
+
+    finally:
+        if conn:
+            conn.close()
 
 
 
@@ -446,6 +707,8 @@ def issue_activation_code(
 
 
 
+
+
 def validate_activation_code(activation_code: str):
     code_hash = hash_otp(activation_code)
 
@@ -462,7 +725,6 @@ def validate_activation_code(activation_code: str):
                   AND UsedAt IS NULL
                   AND ExpiresAt > UTC_TIMESTAMP()
                 LIMIT 1
-                FOR UPDATE
             """, (code_hash,))
 
             record = cur.fetchone()
@@ -478,3 +740,389 @@ def validate_activation_code(activation_code: str):
     finally:
         if conn:
             conn.close()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def prepare_activation_email(user_account_id: int, email: str):
+    email = email.strip().lower()
+
+    conn = None
+
+    try:
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+            # Find eksisterende e-mail
+            cur.execute("""
+                SELECT ID, UserAccountID, IsVerified
+                FROM UserEmails
+                WHERE Email = %s
+                FOR UPDATE
+            """, (email,))
+
+            existing = cur.fetchone()
+
+            if existing:
+                if existing["UserAccountID"] != user_account_id:
+                    raise ValueError("Email already belongs to another account")
+
+                if existing["IsVerified"]:
+                    raise ValueError("Email is already verified")
+
+            # Find kontoens eksisterende PERSONAL-email
+            cur.execute("""
+                SELECT ID, IsVerified
+                FROM UserEmails
+                WHERE UserAccountID = %s
+                  AND EmailType = 'PERSONAL'
+                FOR UPDATE
+            """, (user_account_id,))
+
+            personal = cur.fetchone()
+
+            if personal:
+                if personal["IsVerified"]:
+                    raise ValueError("Verified personal email already exists")
+
+                cur.execute("""
+                    DELETE FROM UserEmails
+                    WHERE ID = %s
+                """, (personal["ID"],))
+
+            # Opret ny, ikke-verificeret email
+            cur.execute("""
+                INSERT INTO UserEmails (
+                    UserAccountID,
+                    Email,
+                    EmailType,
+                    IsVerified,
+                    IsPrimary
+                )
+                VALUES (%s, %s, 'PERSONAL', FALSE, TRUE)
+            """, (user_account_id, email))
+
+            email_id = cur.lastrowid
+
+        conn.commit()
+        return email_id
+
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+
+    finally:
+        if conn:
+            conn.close()
+
+
+
+
+
+
+def create_email_verification_otp(
+    user_account_id: int,
+    user_email_id: int
+):
+    otp = generate_otp()
+    otp_hash = hash_otp(otp)
+
+    conn = None
+
+    try:
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT ID
+                FROM UserEmails
+                WHERE ID = %s
+                  AND UserAccountID = %s
+                  AND IsVerified = FALSE
+                FOR UPDATE
+            """, (user_email_id, user_account_id))
+
+            if not cur.fetchone():
+                raise ValueError("Unverified email not found")
+
+            # Ugyldiggør tidligere VERIFY_EMAIL-koder
+            cur.execute("""
+                UPDATE LoginOTP
+                SET UsedAt = UTC_TIMESTAMP()
+                WHERE UserAccountID = %s
+                  AND UserEmailID = %s
+                  AND Purpose = 'VERIFY_EMAIL'
+                  AND UsedAt IS NULL
+            """, (user_account_id, user_email_id))
+
+            cur.execute("""
+                INSERT INTO LoginOTP (
+                    UserAccountID,
+                    UserEmailID,
+                    OTPHash,
+                    Purpose,
+                    ExpiresAt
+                )
+                VALUES (
+                    %s, %s, %s, 'VERIFY_EMAIL',
+                    DATE_ADD(UTC_TIMESTAMP(), INTERVAL 5 MINUTE)
+                )
+            """, (user_account_id, user_email_id, otp_hash))
+
+        conn.commit()
+        return otp
+
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+
+    finally:
+        if conn:
+            conn.close()
+
+
+
+
+
+
+def send_email_verification_otp(
+    user_account_id: int,
+    user_email_id: int
+):
+    api_key = os.getenv("RESEND_API_KEY")
+
+    if not api_key:
+        raise RuntimeError("RESEND_API_KEY is missing")
+
+    conn = None
+
+    try:
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT Email
+                FROM UserEmails
+                WHERE ID = %s
+                  AND UserAccountID = %s
+                  AND IsVerified = FALSE
+            """, (user_email_id, user_account_id))
+
+            record = cur.fetchone()
+
+        if not record:
+            raise ValueError("Unverified email not found")
+
+        email_address = record["Email"]
+
+    finally:
+        if conn:
+            conn.close()
+
+    otp = create_email_verification_otp(
+        user_account_id,
+        user_email_id
+    )
+
+    resend.api_key = api_key
+
+    return resend.Emails.send({
+        "from": "PushIT <login@mail.pushit.games>",
+        "to": [email_address],
+        "subject": "Bekræft din PushIT-konto",
+        "html": f"""
+            <div style="font-family: Arial, sans-serif;">
+                <h2>Bekræft din PushIT-konto</h2>
+                <p>Indtast denne kode for at bekræfte din e-mail:</p>
+                <h1 style="letter-spacing: 8px;">{otp}</h1>
+                <p>Koden udløber om 5 minutter.</p>
+            </div>
+        """
+    })
+
+
+
+
+
+
+
+
+@auth_router.post("/activate/request")
+def request_account_activation(data: AccountActivationRequest):
+    activation = validate_activation_code(data.activation_code)
+
+    if not activation:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or expired activation code"
+        )
+
+    conn = None
+
+    try:
+        # Klargør e-mailadressen
+        email_id = prepare_activation_email(
+            activation["user_account_id"],
+            str(data.email)
+        )
+
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+            # Opret aktiveringsforløb
+            cur.execute("""
+                INSERT INTO UserActivationSessions (
+                    UserAccountID,
+                    UserEmailID,
+                    ActivationCodeID,
+                    ExpiresAt
+                )
+                VALUES (
+                    %s, %s, %s,
+                    DATE_ADD(UTC_TIMESTAMP(), INTERVAL 10 MINUTE)
+                )
+            """, (
+                activation["user_account_id"],
+                email_id,
+                activation["activation_id"]
+            ))
+
+            session_id = cur.lastrowid
+
+        conn.commit()
+
+        # Send bekræftelseskode
+        send_email_verification_otp(
+            activation["user_account_id"],
+            email_id
+        )
+
+        return {
+            "status": "ok",
+            "message": "Verification code sent",
+            "activation_session_id": session_id
+        }
+
+    except ValueError as e:
+        if conn:
+            conn.rollback()
+
+        raise HTTPException(
+            status_code=400,
+            detail=str(e)
+        )
+
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+
+    finally:
+        if conn:
+            conn.close()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def verify_email_activation_otp(
+    user_account_id: int,
+    user_email_id: int,
+    otp: str
+):
+    conn = None
+
+    try:
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT ID, OTPHash, Attempts,
+                       ExpiresAt > UTC_TIMESTAMP() AS IsValidTime
+                FROM LoginOTP
+                WHERE UserAccountID = %s
+                  AND UserEmailID = %s
+                  AND Purpose = 'VERIFY_EMAIL'
+                  AND UsedAt IS NULL
+                ORDER BY CreatedAt DESC
+                LIMIT 1
+                FOR UPDATE
+            """, (user_account_id, user_email_id))
+
+            record = cur.fetchone()
+
+            if not record:
+                conn.commit()
+                return False
+
+            if not record["IsValidTime"] or record["Attempts"] >= 5:
+                cur.execute("""
+                    UPDATE LoginOTP
+                    SET UsedAt = UTC_TIMESTAMP()
+                    WHERE ID = %s
+                """, (record["ID"],))
+
+                conn.commit()
+                return False
+
+            cur.execute("""
+                UPDATE LoginOTP
+                SET Attempts = Attempts + 1
+                WHERE ID = %s
+            """, (record["ID"],))
+
+            is_correct = verify_otp(otp, record["OTPHash"])
+
+            if is_correct:
+                cur.execute("""
+                    UPDATE LoginOTP
+                    SET UsedAt = UTC_TIMESTAMP()
+                    WHERE ID = %s
+                """, (record["ID"],))
+
+                cur.execute("""
+                    UPDATE UserEmails
+                    SET IsVerified = TRUE,
+                        VerifiedAt = UTC_TIMESTAMP()
+                    WHERE ID = %s
+                      AND UserAccountID = %s
+                      AND IsVerified = FALSE
+                """, (user_email_id, user_account_id))
+
+                if cur.rowcount != 1:
+                    conn.rollback()
+                    return False
+
+            conn.commit()
+            return is_correct
+
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+
+    finally:
+        if conn:
+            conn.close()
+
