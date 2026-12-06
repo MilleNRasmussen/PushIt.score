@@ -4,6 +4,7 @@ import resend
 import secrets
 import hmac
 import hashlib
+from pydantic import BaseModel, EmailStr
 
 
 from fastapi import APIRouter, HTTPException, Header
@@ -12,6 +13,11 @@ auth_router = APIRouter(
     prefix="/auth",
     tags=["Authentication"]
 )
+
+
+class AccountActivationRequest(BaseModel):
+    activation_code: str
+    email: EmailStr
 
 
 def get_auth_conn():
@@ -434,3 +440,41 @@ def issue_activation_code(
             status_code=404,
             detail="User account not found"
         )
+
+
+
+
+
+
+def validate_activation_code(activation_code: str):
+    code_hash = hash_otp(activation_code)
+
+    conn = None
+
+    try:
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT ID, UserAccountID
+                FROM UserActivationCodes
+                WHERE CodeHash = %s
+                  AND UsedAt IS NULL
+                  AND ExpiresAt > UTC_TIMESTAMP()
+                LIMIT 1
+                FOR UPDATE
+            """, (code_hash,))
+
+            record = cur.fetchone()
+
+            if not record:
+                return None
+
+            return {
+                "activation_id": record["ID"],
+                "user_account_id": record["UserAccountID"]
+            }
+
+    finally:
+        if conn:
+            conn.close()
