@@ -340,3 +340,59 @@ def verify_login_otp(
     finally:
         if conn:
             conn.close()
+
+
+
+
+
+def create_activation_code(user_account_id: int):
+    code = secrets.token_urlsafe(12)
+    code_hash = hash_otp(code)
+
+    conn = None
+
+    try:
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+            # Kontrollér at kontoen findes
+            cur.execute("""
+                SELECT ID
+                FROM UserAccounts
+                WHERE ID = %s
+            """, (user_account_id,))
+
+            if not cur.fetchone():
+                raise ValueError("User account not found")
+
+            # Ugyldiggør tidligere aktiveringskoder
+            cur.execute("""
+                UPDATE UserActivationCodes
+                SET UsedAt = UTC_TIMESTAMP()
+                WHERE UserAccountID = %s
+                  AND UsedAt IS NULL
+            """, (user_account_id,))
+
+            # Opret ny aktiveringskode
+            cur.execute("""
+                INSERT INTO UserActivationCodes
+                    (UserAccountID, CodeHash, ExpiresAt)
+                VALUES (
+                    %s,
+                    %s,
+                    DATE_ADD(UTC_TIMESTAMP(), INTERVAL 7 DAY)
+                )
+            """, (user_account_id, code_hash))
+
+        conn.commit()
+
+        return code
+
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+
+    finally:
+        if conn:
+            conn.close()
