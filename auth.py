@@ -754,6 +754,7 @@ def validate_activation_code(activation_code: str):
 
 
 
+
 def prepare_activation_email(user_account_id: int, email: str):
     email = email.strip().lower()
 
@@ -779,6 +780,19 @@ def prepare_activation_email(user_account_id: int, email: str):
 
                 if existing["IsVerified"]:
                     raise ValueError("Email is already verified")
+
+                # Genbrug eksisterende, ubekræftede e-mail
+                email_id = existing["ID"]
+
+                cur.execute("""
+                    UPDATE UserEmails
+                    SET EmailType = 'PERSONAL',
+                        IsPrimary = TRUE
+                    WHERE ID = %s
+                """, (email_id,))
+
+                conn.commit()
+                return email_id
 
             # Find kontoens eksisterende PERSONAL-email
             cur.execute("""
@@ -825,8 +839,6 @@ def prepare_activation_email(user_account_id: int, email: str):
     finally:
         if conn:
             conn.close()
-
-
 
 
 
