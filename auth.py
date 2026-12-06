@@ -6,7 +6,7 @@ import hmac
 import hashlib
 
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Header
 
 auth_router = APIRouter(
     prefix="/auth",
