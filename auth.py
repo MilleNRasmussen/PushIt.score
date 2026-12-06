@@ -396,3 +396,41 @@ def create_activation_code(user_account_id: int):
     finally:
         if conn:
             conn.close()
+
+
+
+@auth_router.post("/admin/activation-code")
+def issue_activation_code(
+    user_account_id: int,
+    x_admin_key: str = Header(None)
+):
+    admin_key = os.getenv("PUSHIT_ADMIN_KEY")
+
+    if not admin_key:
+        raise HTTPException(
+            status_code=500,
+            detail="Admin key is not configured"
+        )
+
+    if not x_admin_key or not hmac.compare_digest(
+        x_admin_key, admin_key
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Unauthorized"
+        )
+
+    try:
+        code = create_activation_code(user_account_id)
+
+        return {
+            "status": "ok",
+            "activation_code": code,
+            "expires_in_days": 7
+        }
+
+    except ValueError:
+        raise HTTPException(
+            status_code=404,
+            detail="User account not found"
+        )
