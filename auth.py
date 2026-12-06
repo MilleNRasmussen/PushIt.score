@@ -1,128 +1,95 @@
-                "UPDATE LoginOTP SET Attempts = Attempts + 1 WHERE ID = %s",
-                (otp_row["ID"],),
-            )
+import os
+import re
+import hashlib
+import hmac
+import secrets
+from datetime import datetime
 
-            if not verify_secret(data.otp, otp_row["OTPHash"]):
-                cur.execute(
-                    """
-                    UPDATE LoginOTP
-                    SET UsedAt = CASE
-                        WHEN Attempts + 1 >= %s THEN UTC_TIMESTAMP()
-                        ELSE UsedAt
-                    END
-                    WHERE ID = %s
-                    """,
-                    (MAX_OTP_ATTEMPTS, otp_row["ID"]),
-                )
-                conn.commit()
-                raise HTTPException(status_code=400, detail="Invalid or expired code")
+import pymysql
+import resend
+from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Header
 
-            cur.execute(
-                "UPDATE LoginOTP SET UsedAt = UTC_TIMESTAMP() WHERE ID = %s",
-                (otp_row["ID"],),
-            )
-            token = create_session_in_transaction(cur, record["UserAccountID"])
 
-            cur.execute(
-                "SELECT UserID FROM UserAccounts WHERE ID = %s",
-                (record["UserAccountID"],),
-            )
-            account = cur.fetchone()
+auth_router = APIRouter(prefix="/auth", tags=["Authentication"])
 
-        conn.commit()
-        return {
-            "status": "ok",
-            "user_id": account["UserID"],
-            "access_token": token,
-            "token_type": "bearer",
-            "expires_in": SESSION_DAYS * 24 * 60 * 60,
-        }
-
-    except HTTPException:
-        if conn:
-            conn.rollback()
-        raise
-    except Exception:
-        if conn:
-            conn.rollback()
-        raise HTTPException(status_code=500, detail="Could not verify login")
-    finally:
-        if conn:
-            conn.close()
+SESSION_DAYS = 30
+ACTIVATION_DAYS = 7
+ACTIVATION_SESSION_MINUTES = 10
+OTP_MINUTES = 5
+MAX_OTP_ATTEMPTS = 5
 
 
 # ---------------------------------------------------------------------------
-# Session: validate current token and logout
+# Request models
 # ---------------------------------------------------------------------------
 
-@auth_router.get("/session")
-def get_current_session(authorization: str | None = Header(default=None)):
-    token = get_bearer_token(authorization)
-    token_hash = hash_session_token(token)
-    conn = None
-
-    try:
-        conn = get_auth_conn()
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT
-                    ua.UserID,
-                    ua.ID AS UserAccountID,
-                    ue.Email
-                FROM UserSessions us
-                JOIN UserAccounts ua ON ua.ID = us.UserAccountID
-                LEFT JOIN UserEmails ue
-                    ON ue.UserAccountID = ua.ID
-                   AND ue.IsPrimary = TRUE
-                   AND ue.IsVerified = TRUE
-                WHERE us.TokenHash = %s
-                  AND us.RevokedAt IS NULL
-                  AND us.ExpiresAt > UTC_TIMESTAMP()
-                  AND ua.IsActive = TRUE
-                LIMIT 1
-                """,
-                (token_hash,),
-            )
-            session = cur.fetchone()
-
-        if not session:
-            raise HTTPException(status_code=401, detail="Session is invalid or expired")
-
-        return {
-            "status": "ok",
-            "user_id": session["UserID"],
-            "email": session["Email"],
-        }
-    except HTTPException:
-        raise
-    except Exception:
-        raise HTTPException(status_code=503, detail="Could not validate session")
-    finally:
-        if conn:
-            conn.close()
+class AccountActivationRequest(BaseModel):
+    activation_code: str
+    email: str
 
 
-@auth_router.post("/logout")
-def logout(authorization: str | None = Header(default=None)):
-    token = get_bearer_token(authorization)
-    conn = None
+class VerifyActivationRequest(BaseModel):
+    activation_session_id: int
+    otp: str
 
-    try:
-        conn = get_auth_conn()
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                UPDATE UserSessions
-                SET RevokedAt = UTC_TIMESTAMP()
-                WHERE TokenHash = %s
-                  AND RevokedAt IS NULL
-                """,
-                (hash_session_token(token),),
-            )
-        conn.commit()
-        return {"status": "ok", "message": "Logged out"}
-    except Exception:
-        if conn:
-            conn.rollback()
-        raise HTTPException(status_code=503, detail="Could not log out")
+
+class LoginRequest(BaseModel):
+    email: str
+
+
+class VerifyLoginRequest(BaseModel):
+    email: str
+    otp: str
+
+
+# ---------------------------------------------------------------------------
+# Database / security helpers
+# ---------------------------------------------------------------------------
+
+def get_auth_conn():
+    required = ("MYSQLHOST", "MYSQLUSER", "MYSQLPASSWORD", "MYSQLDATABASE")
+    missing = [key for key in required if not os.getenv(key)]
+    if missing:
+        raise RuntimeError("Database configuration is incomplete")
+
+    return pymysql.connect(
+        host=os.getenv("MYSQLHOST"),
+        user=os.getenv("MYSQLUSER"),
+        password=os.getenv("MYSQLPASSWORD"),
+        database=os.getenv("MYSQLDATABASE"),
+        port=int(os.getenv("MYSQLPORT", "3306")),
+        cursorclass=pymysql.cursors.DictCursor,
+        autocommit=False,
+        charset="utf8mb4",
+    )
+
+
+def normalize_email(email: str) -> str:
+    value = str(email).strip().lower()
+
+    # Basic syntax validation without the optional email-validator package.
+    # This avoids requiring pydantic[email] in the Railway environment.
+    if (
+        len(value) > 254
+        or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value)
+    ):
+        raise HTTPException(status_code=422, detail="Invalid email address")
+
+    return value
+
+
+def generate_otp() -> str:
+    return f"{secrets.randbelow(1_000_000):06d}"
+
+
+def hash_secret(value: str) -> str:
+    secret = os.getenv("OTP_SECRET")
+    if not secret:
+        raise RuntimeError("OTP_SECRET is not configured")
+
+    return hmac.new(
+        secret.encode("utf-8"),
+        value.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
