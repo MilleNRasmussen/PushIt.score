@@ -5,9 +5,10 @@ import hmac
 import secrets
 from datetime import datetime
 
+
 import pymysql
 import resend
-from pydantic import BaseModel, str
+from pydantic import BaseModel
 from fastapi import APIRouter, HTTPException, Header
 
 
@@ -26,7 +27,7 @@ MAX_OTP_ATTEMPTS = 5
 
 class AccountActivationRequest(BaseModel):
     activation_code: str
-    email: Str
+    email: str
 
 
 class VerifyActivationRequest(BaseModel):
@@ -35,11 +36,11 @@ class VerifyActivationRequest(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    email: Str
+    email: str
 
 
 class VerifyLoginRequest(BaseModel):
-    email: Str
+    email: str
     otp: str
 
 
