@@ -249,7 +249,7 @@ def create_and_send_otp(
     try:
         result = resend.Emails.send(
             {
-                "from": "PushIT <login@mail.pushit.games>",
+                "from": "PushIT <login@pushit.games>",
                 "to": [email_address],
                 "subject": subject,
                 "html": f"""
