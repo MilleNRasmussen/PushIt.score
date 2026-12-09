@@ -4,7 +4,7 @@ import resend
 import json
 import asyncio
 import time
-from fastapi import FastAPI, Request, UploadFile, File, Form
+from fastapi import FastAPI, Request, UploadFile, File, Form, Header
 from typing import List, Optional
 from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
@@ -3561,65 +3561,138 @@ def remove_user_from_group(user_id: int, group_id: int):
 
 
 
+
+
+
 @app.get("/users")
-def read_users(group_id: int | None = None):
+def read_users(
+    group_id: int | None = None,
+    authorization: str | None = Header(default=None)
+):
+    user = get_current_user(authorization)
+
+    # Superadmin må se alle spillere
+    is_super_admin = user["global_role"] == "SUPER_ADMIN"
+
+    # Find de klubber, som brugeren er CLUB_ADMIN for
+    allowed_club_ids = [
+        club["club_id"]
+        for club in user["clubs"]
+        if club["role"] == "CLUB_ADMIN"
+    ]
+
+    if not is_super_admin and not allowed_club_ids:
+        raise HTTPException(
+            status_code=403,
+            detail="You do not have access to player administration"
+        )
+
     conn = get_conn()
     cur = conn.cursor()
 
     try:
-        if group_id is None:
-            cur.execute("""
-                SELECT
-                    ID as id,
-                    Navn as name,
-                    CONCAT('/avatars/', ID, '.png') as avatar,
-                    IF(ButtonID IS NULL, 0, 1) as has_flic
-                FROM Users
-                ORDER BY Navn
-            """)
-        
-        elif group_id == -1:
-           cur.execute("""
-               SELECT
-                   u.ID as id,
-                   u.Navn as name,
-                   CONCAT('/avatars/', u.ID, '.png') as avatar,
-                   IF(u.ButtonID IS NULL, 0, 1) as has_flic
-                FROM Users u
-                LEFT JOIN PlayerGroupMembers pgm
-                    ON pgm.PlayerID = u.ID
-                WHERE pgm.PlayerID IS NULL
-                ORDER BY u.Navn
-            """)
-        
-        
-        
-        
+        if is_super_admin:
+
+            if group_id is None:
+                cur.execute("""
+                    SELECT
+                        ID as id,
+                        Navn as name,
+                        CONCAT('/avatars/', ID, '.png') as avatar,
+                        IF(ButtonID IS NULL, 0, 1) as has_flic
+                    FROM Users
+                    ORDER BY Navn
+                """)
+
+            elif group_id == -1:
+                cur.execute("""
+                    SELECT
+                        u.ID as id,
+                        u.Navn as name,
+                        CONCAT('/avatars/', u.ID, '.png') as avatar,
+                        IF(u.ButtonID IS NULL, 0, 1) as has_flic
+                    FROM Users u
+                    LEFT JOIN PlayerGroupMembers pgm
+                        ON pgm.PlayerID = u.ID
+                    WHERE pgm.PlayerID IS NULL
+                    ORDER BY u.Navn
+                """)
+
+            else:
+                cur.execute("""
+                    SELECT DISTINCT
+                        u.ID as id,
+                        u.Navn as name,
+                        CONCAT('/avatars/', u.ID, '.png') as avatar,
+                        IF(u.ButtonID IS NULL, 0, 1) as has_flic
+                    FROM Users u
+                    JOIN PlayerGroupMembers pgm
+                        ON pgm.PlayerID = u.ID
+                    WHERE pgm.GroupID = %s
+                    ORDER BY u.Navn
+                """, (group_id,))
+
         else:
-            cur.execute("""
-                SELECT DISTINCT
-                    u.ID as id,
-                    u.Navn as name,
-                    CONCAT('/avatars/', u.ID, '.png') as avatar,
-                    IF(u.ButtonID IS NULL, 0, 1) as has_flic
-                FROM Users u
-                JOIN PlayerGroupMembers pgm
-                    ON pgm.PlayerID = u.ID
-                WHERE pgm.GroupID = %s
-                ORDER BY u.Navn
-            """, (group_id,))
-        
+            placeholders = ",".join(["%s"] * len(allowed_club_ids))
 
-        rows = cur.fetchall()
-        return rows
+            if group_id == -1:
+                # Spillere uden klubtilknytning er ikke synlige
+                cur.execute("SELECT 1 WHERE 1 = 0")
 
-    except Exception as e:
-        return {
-            "error": str(e)
-        }
+            elif group_id is None:
+                cur.execute(f"""
+                    SELECT DISTINCT
+                        u.ID as id,
+                        u.Navn as name,
+                        CONCAT('/avatars/', u.ID, '.png') as avatar,
+                        IF(u.ButtonID IS NULL, 0, 1) as has_flic
+                    FROM Users u
+                    JOIN PlayerGroupMembers pgm
+                        ON pgm.PlayerID = u.ID
+                    JOIN PlayerGroups pg
+                        ON pg.ID = pgm.GroupID
+                    WHERE pg.ClubID IN ({placeholders})
+                    ORDER BY u.Navn
+                """, tuple(allowed_club_ids))
+
+            else:
+                cur.execute(f"""
+                    SELECT DISTINCT
+                        u.ID as id,
+                        u.Navn as name,
+                        CONCAT('/avatars/', u.ID, '.png') as avatar,
+                        IF(u.ButtonID IS NULL, 0, 1) as has_flic
+                    FROM Users u
+                    JOIN PlayerGroupMembers pgm
+                        ON pgm.PlayerID = u.ID
+                    JOIN PlayerGroups pg
+                        ON pg.ID = pgm.GroupID
+                    WHERE pgm.GroupID = %s
+                      AND pg.ClubID IN ({placeholders})
+                    ORDER BY u.Navn
+                """, (group_id, *allowed_club_ids))
+
+        return cur.fetchall()
 
     finally:
         conn.close()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 @app.get("/club/{token}")
