@@ -225,6 +225,46 @@ def get_current_user(authorization: str | None):
 
 
 
+def require_super_admin(authorization: str | None):
+    """Require the SUPER_ADMIN global role."""
+    user = get_current_user(authorization)
+
+    if user["global_role"] != "SUPER_ADMIN":
+        raise HTTPException(
+            status_code=403,
+            detail="Super administrator access required"
+        )
+
+    return user
+
+
+def require_club_admin(
+    authorization: str | None,
+    club_id: int
+):
+    """Require SUPER_ADMIN or CLUB_ADMIN access to the specified club."""
+    user = get_current_user(authorization)
+
+    if user["global_role"] == "SUPER_ADMIN":
+        return user
+
+    for club in user["clubs"]:
+        if (
+            club["club_id"] == club_id
+            and club["role"] == "CLUB_ADMIN"
+        ):
+            return user
+
+    raise HTTPException(
+        status_code=403,
+        detail="You do not have administrator access to this club"
+    )
+
+
+
+
+
+
 
 
 
