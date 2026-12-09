@@ -125,6 +125,110 @@ def get_bearer_token(authorization: str | None) -> str:
     return token.strip()
 
 
+
+
+
+
+
+
+def get_current_user(authorization: str | None):
+    """
+    Validate the current session and return the authenticated
+    user's identity, global role and club roles.
+    """
+    token = get_bearer_token(authorization)
+    token_hash = hash_session_token(token)
+    conn = None
+
+    try:
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    ua.UserID,
+                    ua.ID AS UserAccountID,
+                    ua.GlobalRole,
+                    ue.Email,
+                    cc.ID AS CustomerClubID,
+                    cc.ClubID,
+                    cc.ClubName,
+                    ucr.Role AS ClubRole
+                FROM UserSessions us
+                JOIN UserAccounts ua ON ua.ID = us.UserAccountID
+                LEFT JOIN UserEmails ue
+                    ON ue.UserAccountID = ua.ID
+                   AND ue.IsPrimary = TRUE
+                   AND ue.IsVerified = TRUE
+                LEFT JOIN UserClubRoles ucr
+                    ON ucr.UserID = ua.UserID
+                   AND ucr.IsActive = TRUE
+                LEFT JOIN CustomerClub cc
+                    ON cc.ID = ucr.CustomerClubID
+                   AND cc.IsActive = TRUE
+                WHERE us.TokenHash = %s
+                  AND us.RevokedAt IS NULL
+                  AND us.ExpiresAt > UTC_TIMESTAMP()
+                  AND ua.IsActive = TRUE
+                """,
+                (token_hash,),
+            )
+
+            rows = cur.fetchall()
+
+        if not rows:
+            raise HTTPException(
+                status_code=401,
+                detail="Session is invalid or expired"
+            )
+
+        user = rows[0]
+        clubs = []
+
+        for row in rows:
+            if row["CustomerClubID"] is not None:
+                clubs.append({
+                    "customer_club_id": row["CustomerClubID"],
+                    "club_id": row["ClubID"],
+                    "club_name": row["ClubName"],
+                    "role": row["ClubRole"]
+                })
+
+        return {
+            "user_id": user["UserID"],
+            "user_account_id": user["UserAccountID"],
+            "email": user["Email"],
+            "global_role": user["GlobalRole"],
+            "clubs": clubs
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        logger.exception("Could not validate current user")
+        raise HTTPException(
+            status_code=503,
+            detail="Could not validate session"
+        )
+
+    finally:
+        if conn:
+            conn.close()
+
+
+
+
+
+
+
+
+
+
+
+
+
 def enforce_otp_rate_limit(cur, user_account_id: int, user_email_id: int, purpose: str):
     """Limits: 1/minute, 3/15 minutes and 10/hour, per email and purpose."""
     limits = ((60, 1), (900, 3), (3600, 10))
@@ -924,85 +1028,10 @@ def verify_login(data: VerifyLoginRequest):
 # ---------------------------------------------------------------------------
 
 @auth_router.get("/session")
-def get_current_session(authorization: str | None = Header(default=None)):
-    token = get_bearer_token(authorization)
-    token_hash = hash_session_token(token)
-    conn = None
-
-    try:
-        conn = get_auth_conn()
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT
-                    ua.UserID,
-                    ua.ID AS UserAccountID,
-                    ua.GlobalRole,
-                    ue.Email,
-                    cc.ID AS CustomerClubID,
-                    cc.ClubID,
-                    cc.ClubName,
-                    ucr.Role AS ClubRole
-                FROM UserSessions us
-                JOIN UserAccounts ua ON ua.ID = us.UserAccountID
-                LEFT JOIN UserEmails ue
-                    ON ue.UserAccountID = ua.ID
-                   AND ue.IsPrimary = TRUE
-                   AND ue.IsVerified = TRUE
-                LEFT JOIN UserClubRoles ucr
-                    ON ucr.UserID = ua.UserID
-                   AND ucr.IsActive = TRUE
-                LEFT JOIN CustomerClub cc
-                    ON cc.ID = ucr.CustomerClubID
-                   AND cc.IsActive = TRUE
-                WHERE us.TokenHash = %s
-                  AND us.RevokedAt IS NULL
-                  AND us.ExpiresAt > UTC_TIMESTAMP()
-                  AND ua.IsActive = TRUE
-                """,
-                (token_hash,),
-            )
-            rows = cur.fetchall()
-
-        if not rows:
-            raise HTTPException(
-                status_code=401,
-                detail="Session is invalid or expired"
-            )
-
-        session = rows[0]
-
-        clubs = []
-
-        for row in rows:
-            if row["CustomerClubID"] is not None:
-                clubs.append({
-                    "customer_club_id": row["CustomerClubID"],
-                    "club_id": row["ClubID"],
-                    "club_name": row["ClubName"],
-                    "role": row["ClubRole"]
-                })
-
-        return {
-            "status": "ok",
-            "user_id": session["UserID"],
-            "email": session["Email"],
-            "global_role": session["GlobalRole"],
-            "clubs": clubs
-        }
-
-    except HTTPException:
-        raise
-    except Exception:
-        logger.exception("Could not validate session")
-        raise HTTPException(
-            status_code=503,
-            detail="Could not validate session"
-        )
-    finally:
-        if conn:
-            conn.close()
-
+def get_current_session(
+    authorization: str | None = Header(default=None)
+):
+    return get_current_user(authorization)
 
 
 
