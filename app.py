@@ -1,5 +1,6 @@
 import os 
 import pymysql
+import resend
 import json
 import asyncio
 import time
@@ -11,7 +12,15 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi.responses import StreamingResponse
 from fastapi.responses import JSONResponse
 from fastapi import WebSocket 
+from auth import auth_router
 
+
+
+from fastapi import APIRouter, Request
+
+router = APIRouter()
+
+active_test = None
 
 hold_state = {
     "home": 0,
@@ -20,7 +29,10 @@ hold_state = {
 
 COMBO_WINDOW = 1000  # ms
 
+
 app = FastAPI()
+
+app.include_router(auth_router)
 
 # ---------- SSE CLIENTS ----------
 clients = []
@@ -57,17 +69,118 @@ def get_conn():
         charset="utf8mb4"
     )
 
+
+def check_match_completed(cur, match_id):
+
+    cur.execute("""
+        SELECT
+            mh.MatchSet,
+            COALESCE(msa.HomeSet, 0) AS HomeSet,
+            COALESCE(msa.AwaySet, 0) AS AwaySet
+        FROM MatchHeader mh
+        LEFT JOIN MatchesScoreActual msa
+            ON msa.MatchHeaderID = mh.ID
+        WHERE mh.ID = %s
+        LIMIT 1
+    """, (match_id,))
+
+    match = cur.fetchone()
+
+    if not match:
+        return
+
+    # NULL betyder best-of-3
+    match_set = match["MatchSet"] or 3
+
+    sets_to_win = 3 if match_set == 5 else 2
+
+    is_completed = int(
+        match["HomeSet"] >= sets_to_win
+        or match["AwaySet"] >= sets_to_win
+    )
+
+    # Opdater kun hvis værdien har ændret sig
+    cur.execute("""
+        UPDATE MatchHeader
+        SET IsCompleted = %s
+        WHERE ID = %s
+          AND IsCompleted <> %s
+    """, (is_completed, match_id, is_completed))
+
+
+
+
+
 # ---------- MODELS ----------
 class MatchCreate(BaseModel):
     match_type_id: int
     match_gamemode_id: int
     players: List[int]
     public_token: Optional[str] = None
+    team_a_button: str | None = None
+    team_b_button: str | None = None
+    server_match_player_id: int
+
+
+
+
+class MatchPlayersCheck(BaseModel):
+    players: List[int]
+
+
+
 
 class UserUpdate(BaseModel):
     name: str | None = None
     has_flic: int | None = None
     button_id: str | None = None
+
+
+# ---------- FOLLOW USER ----------
+
+@app.post("/users/{follower_id}/follow/{followed_id}")
+def follow_user(follower_id: int, followed_id: int):
+
+    if follower_id == followed_id:
+        return {"error": "Du kan ikke følge dig selv"}
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        # Kontroller at begge brugere findes
+        cur.execute("""
+            SELECT ID
+            FROM Users
+            WHERE ID IN (%s, %s)
+        """, (follower_id, followed_id))
+
+        users = cur.fetchall()
+
+        if len(users) != 2:
+            return {"error": "Bruger ikke fundet"}
+
+        # Opret follow-relation
+        cur.execute("""
+            INSERT IGNORE INTO UserFollow
+                (FollowerUserID, FollowedUserID)
+            VALUES (%s, %s)
+        """, (follower_id, followed_id))
+
+        conn.commit()
+
+        return {
+            "status": "ok",
+            "following": True,
+            "already_following": cur.rowcount == 0
+        }
+
+    except Exception as e:
+        conn.rollback()
+        return {"error": str(e)}
+
+    finally:
+        conn.close()
 
 
 # =====================================================
@@ -116,18 +229,37 @@ async def flic_events():
 # BROADCAST FUNCTIONS (beholdt)
 # =====================================================
 def broadcast_flic(button_id):
+    print("PAIR EVENT:", button_id, flush=True)
+   
     for queue in clients:
         queue.put_nowait({
             "type": "pairing",
             "flic_id": button_id
         })
+  
 
-def broadcast_known(button_id, name):
+def broadcast_known(button_id, player_id, name):
+    print("🔥 BROADCAST KNOWN", button_id, player_id, name, flush=True)
+    print("🔥 CLIENTS:", len(clients), flush=True)
+    
     for queue in clients:
+        print("🔥 SENDER TIL CLIENT", flush=True)
+        
         queue.put_nowait({
             "type": "known",
             "flic_id": button_id,
+            "player_id": player_id,
             "name": name
+        })
+
+def broadcast_corporate(button_id, description):
+    print("CORPORATE EVENT:", button_id, description, flush=True)
+
+    for queue in clients:
+        queue.put_nowait({
+            "type": "corporate",
+            "flic_id": button_id,
+            "description": description
         })
 
 # =====================================================
@@ -144,35 +276,7 @@ def broadcast_match_end(token):
         })
       
 
-# =====================================================
-# AUTO PAUSE JOB
-# =====================================================
 
-def pause_inactive_matches():
-
-    conn = get_conn()
-    cur = conn.cursor()
-
-    try:
-
-        cur.execute("""
-           UPDATE MatchHeader mh
-           LEFT JOIN (
-                SELECT MatchHeaderID, MAX(Timestamp) AS LastPoint
-                FROM MatchDetailPoint
-                WHERE Deleted = 0
-                GROUP BY MatchHeaderID
-            ) md ON md.MatchHeaderID = mh.ID
-            SET mh.Status='SystemPaused',
-                PausedAt = NOW()
-            WHERE mh.Status='Live'
-            AND COALESCE(md.LastPoint, mh.StartedAt) < NOW() - INTERVAL 4 MINUTE;
-        """)
-
-        conn.commit()
-
-    finally:
-        conn.close()
 
 # =====================================================
 # CLOSE FINISHED MATCHES
@@ -180,15 +284,32 @@ def pause_inactive_matches():
 # =====================================================
 
 def close_finished_matches():
+    print("🔥 Scheduler tick", flush=True)
     conn = get_conn()
     cur = conn.cursor()
     try:
         cur.execute("""
-            UPDATE MatchHeader
-            SET Status = 'Closed',
-                FinishedAt = NOW()
-            WHERE Status = 'FinishedPending'
-            AND Timestamp < NOW() - INTERVAL 2 MINUTE;
+                        
+            UPDATE MatchHeader mh
+            LEFT JOIN (
+                SELECT
+                MatchHeaderID,
+                MAX(Timestamp) AS LastPoint
+                FROM MatchDetailPoint
+                WHERE Deleted = 0
+                GROUP BY MatchHeaderID
+            ) md ON md.MatchHeaderID = mh.ID
+
+            SET mh.Status = 'Closed'
+
+            WHERE mh.Status IN ( 'Live','Paused','SystemPaused','ManualPaused')
+            AND COALESCE(
+                  mh.PausedAt,
+                  md.LastPoint,
+                  mh.StartedAt
+                ) < NOW() - INTERVAL 10 MINUTE;
+
+           
         """)
         conn.commit()
     finally:
@@ -199,25 +320,6 @@ def close_finished_matches():
 # USERS
 # =====================================================
 
-@app.get("/users")
-@app.get("/Users/")
-def read_users():
-    conn = get_conn()
-    cur = conn.cursor()
-
-    cur.execute("""
-        SELECT
-            ID as id,
-            Navn as name,
-            CONCAT('/avatars/', ID, '.png') as avatar,
-            IF(ButtonID IS NULL, 0, 1) as has_flic
-        FROM Users
-    """)
-
-    users = cur.fetchall()
-    conn.close()
-
-    return users
 
 
 
@@ -349,6 +451,79 @@ async def update_user(user_id: int, data: UserUpdate):
         conn.close()
 
 
+# ---------- CHECK UNFINISHED MATCHES ----------
+@app.post("/check-unfinished-matches")
+def check_unfinished_matches(data: MatchPlayersCheck):
+
+    if not data.players:
+        return {"matches": []}
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        placeholders = ",".join(["%s"] * len(data.players))
+
+        cur.execute(f"""
+            SELECT
+                mh.ID AS match_id,
+                mh.TableID,
+                mh.Status,
+                mh.StartedAt,
+                COUNT(DISTINCT mp.PlayerID) AS player_count
+            FROM MatchHeader mh
+            JOIN MatchPlayers mp
+                ON mp.MatchID = mh.ID
+            WHERE mp.PlayerID IN ({placeholders})
+              AND mh.IsCompleted = 0
+            GROUP BY
+                mh.ID,
+                mh.TableID,
+                mh.Status,
+                mh.StartedAt
+            HAVING COUNT(DISTINCT mp.PlayerID) = %s
+            ORDER BY mh.ID DESC
+        """, (*data.players, len(set(data.players))))
+
+        matches = cur.fetchall()
+
+        return {"matches": matches}
+
+    except Exception as e:
+        print("CHECK UNFINISHED MATCHES ERROR:", str(e))
+        return {"error": str(e)}
+
+    finally:
+        conn.close()
+
+
+def send_match_notification(match_id, player_names):
+    try:
+        api_key = os.getenv("RESEND_API_KEY")
+
+        if not api_key:
+            raise RuntimeError("RESEND_API_KEY is missing")
+
+        resend.api_key = api_key
+
+        players_html = "".join(
+            f"<li>{name}</li>" for name in player_names
+        )
+
+        resend.Emails.send({
+            "from": "PushIT <kampe@pushit.games>",
+            "to": ["clauslinefrederikmille@gmail.com"],
+            "subject": f"Ny kamp startet – Match #{match_id}",
+            "html": f"""
+                <h2>Ny kamp startet på PushIT</h2>
+                <p><strong>Kamp-ID:</strong> {match_id}</p>
+                <p><strong>Spillere:</strong></p>
+                <ul>{players_html}</ul>
+            """
+        })
+
+    except Exception as e:
+        print(f"Match notification failed: {e}")
 
 
 # ---------- CREATE MATCH ----------
@@ -399,13 +574,17 @@ async def create_match(data: MatchCreate):
         # 🔥 INSERT MATCH
         cur.execute("""
         INSERT INTO MatchHeader 
-            (TableID, MatchTypeID, MatchGameModeID, PublicToken, Status, StartedAt, Timestamp)
-        VALUES (%s, %s, %s, %s, 'Live', NOW(), NOW())
+            (TableID, MatchTypeID, MatchGameModeID, PublicToken, Team1ButtonID,
+    Team2ButtonID, StartingServerMatchPlayerID,Status, StartedAt, Timestamp)
+        VALUES (%s, %s, %s, %s, %s, %s, %s,'Live', NOW(), NOW())
         """, (
             table_id,
             data.match_type_id,
             data.match_gamemode_id,
-            data.public_token if data.public_token else None
+            data.public_token if data.public_token else None,
+            data.team_a_button,
+            data.team_b_button,
+            data.server_match_player_id
         ))
 
         match_id = cur.lastrowid
@@ -414,16 +593,44 @@ async def create_match(data: MatchCreate):
             conn.rollback()
             return {"error": "Match blev ikke oprettet"}
 
-        # 🔥 indsæt spillere
+ 
+        # 🔥 indsæt spillere inkl. snapshot af ButtonID
         player_number = 1
         for player_id in data.players:
             cur.execute("""
-                INSERT INTO MatchPlayers (MatchID, PlayerID, PlayerNumber, Timestamp)
-                VALUES (%s, %s, %s, NOW())
-            """, (match_id, player_id, player_number))
+                INSERT INTO MatchPlayers (MatchID, PlayerID, PlayerNumber, ButtonID, Timestamp)
+                SELECT
+                    %s,
+                    ID,
+                    %s,
+                    ButtonID,
+                    NOW()
+                FROM Users
+                WHERE ID = %s
+            """, (match_id, player_number, player_id))
+
+            if cur.rowcount != 1:
+                raise Exception(f"Kunne ikke indsætte spiller {player_id} i MatchPlayers")
+
             player_number += 1
 
+
+
+
+
+
+
+
+
+
+        
+        
+        
         conn.commit()
+
+        # Send mail om ny kamp – må ikke påvirke kampoprettelsen
+        send_match_notification(match_id, [])
+        
         return {"match_id": match_id}
 
     except Exception as e:
@@ -441,6 +648,7 @@ def read_match_livescore(match_id: int):
     cur.execute("""
         SELECT
             mh.ID as MatchHeaderID,
+            mh.StartingServerMatchPlayerID,
             COALESCE(msa.HomeTeamPoint, 0) as HomeTeamPoint,
             COALESCE(msa.HomeGame, 0) as HomeGame,
             COALESCE(msa.HomeSet, 0) as HomeSet,
@@ -467,15 +675,18 @@ def read_match_livescore(match_id: int):
     """, (match_id,))
     row = cur.fetchone()
     status = row["Status"] if row else "Live"
+    
     cur.execute("""
-        SELECT mp.PlayerNumber, u.Navn
+        SELECT mp.PlayerID, mp.PlayerNumber, u.Navn
         FROM MatchPlayers mp
         JOIN Users u ON u.ID = mp.PlayerID
         WHERE mp.MatchID = %s
         ORDER BY mp.PlayerNumber
     """, (match_id,))
     players = cur.fetchall()
+    
     conn.close()
+    
     if not score:
         score = {
             "MatchHeaderID": match_id,
@@ -494,15 +705,225 @@ def read_match_livescore(match_id: int):
        home = [p["Navn"] for p in players if p["PlayerNumber"] in (1, 2)]
        away = [p["Navn"] for p in players if p["PlayerNumber"] in (3, 4)]
 
+
+
+
+
+
+
+
+
+
+    # =====================================================
+    # FIND CURRENT SERVER
+    # =====================================================
+    current_server_match_player_id = None
+
+    starting_server_id = score.get(
+        "StartingServerMatchPlayerID"
+    )
+
+    if starting_server_id is not None and players:
+
+        # Sammenlign ID'er med samme datatype
+        starting_server_id = int(starting_server_id)
+
+        total_games = (
+            int(score.get("HomeGame") or 0)
+            + int(score.get("AwayGame") or 0)
+        )
+
+        home_game = int(score.get("HomeGame") or 0)
+        away_game = int(score.get("AwayGame") or 0)
+
+        # =================================================
+        # 1v1
+        # =================================================
+        if len(players) == 2:
+
+            ordered_players = [
+                int(p["PlayerID"])
+                for p in players
+            ]
+
+            if starting_server_id in ordered_players:
+
+                start_index = ordered_players.index(
+                    starting_server_id
+                )
+
+                # TIE-BREAK: 6-6 I GAMES
+                if home_game == 6 and away_game == 6:
+
+                    total_tb_points = (
+                        int(score.get("HomeTeamPoint") or 0)
+                        + int(score.get("AwayTeamPoint") or 0)
+                    )
+
+                    if total_tb_points == 0:
+                        current_index = start_index
+                    else:
+                        server_changes = (
+                            1 + (total_tb_points - 1) // 2
+                        )
+                        current_index = (
+                            start_index + server_changes
+                        ) % 2
+
+                # ALMINDELIGE GAMES
+                else:
+                    current_index = (
+                        start_index + total_games
+                    ) % 2
+
+                current_server_match_player_id = (
+                    ordered_players[current_index]
+                )
+
+        # =================================================
+        # 2v2
+        # =================================================
+        elif len(players) == 4:
+
+            player_by_number = {
+                int(p["PlayerNumber"]): int(p["PlayerID"])
+                for p in players
+            }
+
+            start_number = next(
+                (
+                    int(p["PlayerNumber"])
+                    for p in players
+                    if int(p["PlayerID"]) == starting_server_id
+                ),
+                None
+            )
+
+            if start_number is not None:
+
+                # Holdenes faste serverrækkefølge
+                if start_number in (1, 2):
+
+                    teammate = (
+                        2 if start_number == 1 else 1
+                    )
+                    opponent_1 = 3
+                    opponent_2 = 4
+
+                else:
+
+                    teammate = (
+                        4 if start_number == 3 else 3
+                    )
+                    opponent_1 = 1
+                    opponent_2 = 2
+
+                server_order = [
+                    player_by_number[start_number],
+                    player_by_number[opponent_1],
+                    player_by_number[teammate],
+                    player_by_number[opponent_2]
+                ]
+
+                # TIE-BREAK: 6-6 I GAMES
+                if home_game == 6 and away_game == 6:
+
+                    total_tb_points = (
+                        int(score.get("HomeTeamPoint") or 0)
+                        + int(score.get("AwayTeamPoint") or 0)
+                    )
+
+                    if total_tb_points == 0:
+                        server_index = 0
+                    else:
+                        server_index = (
+                            1 + (total_tb_points - 1) // 2
+                        ) % 4
+
+                    current_server_match_player_id = (
+                        server_order[
+                            (start_number * 0 + server_index)
+                        ]
+                    )
+
+                # ALMINDELIGE GAMES
+                else:
+
+                    current_server_match_player_id = (
+                        server_order[total_games % 4]
+                    )
+
+
+    if conn.open:
+        conn.close()
+
+
+
+
+
+
+
+    # =====================================================
+    # RESPONSE
+    # =====================================================
+
     
     return {
         "score": score,
         "status": status,
         "homePlayers": home,
         "awayPlayers": away,
-        "setDefault": set_default
+        "setDefault": set_default,
+        "currentServerMatchPlayerID":
+            current_server_match_player_id
         
     }
+
+
+
+# =====================================================
+# HELPER
+# =====================================================
+
+def check_button(cur, button_id):
+    # Spiller?
+    cur.execute("""
+        SELECT Navn
+        FROM Users
+        WHERE ButtonID=%s
+        LIMIT 1
+    """, (button_id,))
+    row = cur.fetchone()
+    if row:
+        return {
+            "type": "player",
+            "name": row["Navn"]
+        }
+
+    # Corporate?
+    cur.execute("""
+        SELECT Description, PublicToken
+        FROM CorporateButtons
+        WHERE ButtonID=%s
+        LIMIT 1
+    """, (button_id,))
+    row = cur.fetchone()
+    if row:
+        return {
+            "type": "corporate",
+            "description": row["Description"],
+            "public_token": row["PublicToken"]
+        }
+
+    return {"type": "unknown"}
+
+
+
+
+
+
+
+
 # =====================================================
 # FLIC BUTTONS
 # =====================================================
@@ -529,19 +950,25 @@ async def flic_webhook_home(request: Request):
         if not button_id:
             return {"error": "No button id"}
 
-        cur.execute("""
-            SELECT Navn
-            FROM Users
-            WHERE ButtonID = %s
-        """, (button_id,))
+        button = check_button(cur, button_id)
+        print("CHECK:", button, flush=True)
 
-        user = cur.fetchone()
-
-        if not user:
+        if button["type"] == "unknown":
+            print("CASE: UNKNOWN", flush=True)
             broadcast_flic(button_id)
             return {"status": "pairing"}
 
-        broadcast_known(button_id, user["Navn"])
+        if button["type"] == "player":
+            print("CASE: PLAYER", flush=True)
+            broadcast_known(button_id, button["name"])
+
+        if button["type"] == "corporate":
+            print("CASE: CORPORATE", flush=True)
+            broadcast_corporate(
+                button_id,
+                button["description"]
+            )
+            return {"status": "corporate"}
 
         cur.callproc(
             "SP_InsertIntoMatchDetailPadel_Home",
@@ -583,19 +1010,22 @@ async def flic_webhook_away(request: Request):
         if not button_id:
             return {"error": "No button id"}
 
-        cur.execute("""
-            SELECT Navn
-            FROM Users
-            WHERE ButtonID = %s
-        """, (button_id,))
+        button = check_button(cur, button_id)
 
-        user = cur.fetchone()
-
-        if not user:
+        if button["type"] == "unknown":
             broadcast_flic(button_id)
             return {"status": "pairing"}
 
-        broadcast_known(button_id, user["Navn"])
+        if button["type"] == "player":
+            broadcast_known(button_id, button["name"])
+
+        if button["type"] == "corporate":
+            broadcast_corporate(
+                button_id,
+                button["description"]
+            )
+            return {"status": "corporate"}
+
 
         cur.callproc(
             "SP_InsertIntoMatchDetailPadel_Away",
@@ -616,9 +1046,241 @@ async def flic_webhook_away(request: Request):
 
 
 
-# =====================================================
-# Live token
-# =====================================================
+
+
+
+
+@app.post("/api/live/setup")
+def activate_live_setup(data: dict):
+
+    token = data.get("token")
+
+    if not token:
+        return {"error": "Token mangler"}
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        cur.execute("""
+            INSERT INTO LiveSetup
+                (Token, Active, UpdatedAt)
+            VALUES
+                (%s, TRUE, NOW())
+            ON DUPLICATE KEY UPDATE
+                Active = TRUE,
+                UpdatedAt = NOW()
+        """, (token,))
+
+        conn.commit()
+
+        return {"ok": True}
+
+    except Exception as e:
+        conn.rollback()
+        return {"error": str(e)}
+
+    finally:
+        conn.close()
+
+
+
+@app.post("/api/live/setup/state")
+def save_live_setup_state(data: dict):
+
+    token = data.get("token")
+
+    if not token:
+        return {"error": "Token mangler"}
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+
+        state = {
+            "teamA": data.get("teamA"),
+            "teamB": data.get("teamB"),
+            "teamAButton": data.get("teamAButton"),
+            "teamBButton": data.get("teamBButton"),
+            "mode": data.get("mode"),
+            "matchType": data.get("matchType"),
+            "selectedServer": data.get("selectedServer"),
+            "serverDrawRunning": data.get("serverDrawRunning"),
+        }
+
+        cur.execute("""
+            INSERT INTO LiveSetupState
+                (Token, State, UpdatedAt)
+            VALUES
+                (%s, %s, NOW())
+            ON DUPLICATE KEY UPDATE
+                State = VALUES(State),
+                UpdatedAt = NOW()
+        """, (
+            token,
+            json.dumps(state)
+        ))
+
+        conn.commit()
+
+        return {"ok": True}
+
+    except Exception as e:
+        conn.rollback()
+        return {"error": str(e)}
+
+    finally:
+        conn.close()
+
+
+
+
+
+
+
+
+@app.get("/api/live/setup/state/{token}")
+def get_live_setup_state(token: str):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        cur.execute("""
+            SELECT
+                lss.State,
+                ls.UpdatedAt,
+                CASE
+                    WHEN ls.UpdatedAt < NOW() - INTERVAL 2 MINUTE
+                    THEN 1
+                    ELSE 0
+                END AS IsExpired
+            FROM LiveSetupState lss
+            JOIN LiveSetup ls
+            ON ls.Token = lss.Token
+            WHERE lss.Token = %s
+            LIMIT 1
+        """, (token,))
+
+
+
+
+
+
+
+
+
+
+        
+
+        row = cur.fetchone()
+
+        # Ingen gemt opsætning: sørg for, at den er deaktiveret
+        if not row:
+            cur.execute("""
+                UPDATE LiveSetup
+                SET Active = FALSE,
+                    UpdatedAt = NOW()
+                WHERE Token = %s
+            """, (token,))
+
+            conn.commit()
+
+            return {
+                "active": False,
+                "state": None
+            }
+
+        # Opsætningen er mere end 2 minutter gammel
+        if row["IsExpired"]:
+            cur.execute("""
+                UPDATE LiveSetup
+                SET Active = FALSE,
+                    UpdatedAt = NOW()
+                WHERE Token = %s
+            """, (token,))
+
+            cur.execute("""
+                DELETE FROM LiveSetupState
+                WHERE Token = %s
+            """, (token,))
+
+            conn.commit()
+
+            return {
+                "active": False,
+                "state": None
+            }
+
+        # Opsætningen er stadig gyldig
+        return {
+            "active": True,
+            "state": json.loads(row["State"]),
+            "updatedAt": row["UpdatedAt"]
+        }
+
+    except Exception as e:
+        conn.rollback()
+        return {"error": str(e)}
+
+    finally:
+        conn.close()
+
+
+
+
+
+@app.post("/api/live/setup/reset")
+def reset_live_setup(data: dict):
+
+    token = data.get("token")
+
+    if not token:
+        return {"error": "Token mangler"}
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        cur.execute("""
+            UPDATE MatchHeader
+            SET Status = 'Closed'
+            WHERE PublicToken = %s
+              AND Status IN ('FinishedPending', 'Finished')
+        """, (token,))
+
+        closed_matches = cur.rowcount
+
+        cur.execute("""
+            UPDATE LiveSetup
+            SET Active = FALSE,
+                UpdatedAt = NOW()
+            WHERE Token = %s
+        """, (token,))
+
+        cur.execute("""
+            DELETE FROM LiveSetupState
+            WHERE Token = %s
+        """, (token,))
+
+        conn.commit()
+
+        return {
+            "ok": True,
+            "token": token,
+            "closed_matches": closed_matches
+         }
+
+    except Exception as e:
+
+        conn.rollback()
+        print("RESET LIVE SETUP ERROR:", str(e), flush=True)
+        return {"ok": False, "error": str(e)}
+
+    finally:
+        conn.close()
+
+
 
 
 @app.get("/api/live/{token}")
@@ -626,27 +1288,101 @@ def get_live_match(token: str):
     conn = get_conn()
     cur = conn.cursor()
 
-    cur.execute("""
-        SELECT ID, Status
-        FROM MatchHeader
-        WHERE PublicToken = %s
-        AND Status IN ('Live','FinishedPending')
-        ORDER BY ID DESC
-        LIMIT 1
-    """, (token,))
+    try:
+        # Find the latest active match for this public token.
+        cur.execute("""
+            SELECT ID, Status
+            FROM MatchHeader
+            WHERE PublicToken = %s
+              AND Status IN (
+                  'Live',
+                  'FinishedPending',
+                  'SystemPaused'
+              )
+            ORDER BY ID DESC
+            LIMIT 1
+        """, (token,))
 
-    match = cur.fetchone()
-    conn.close()
+        match = cur.fetchone()
 
-    if match:
-        return {"match_id": match["ID"],
-                "status": match["Status"]
-               }
-    
-    return {
-         "match_id": None,
-         "status": None
-    }
+        if match:
+            return {
+                "match_id": match["ID"],
+                "status": match["Status"],
+                "setup_active": False
+            }
+
+        # If no match exists, check whether the QR setup is still active.
+        cur.execute("""
+            SELECT
+                ls.Active,
+                lss.UpdatedAt,
+                CASE
+                    WHEN ls.UpdatedAt < NOW() - INTERVAL 2 MINUTE
+                    THEN 1
+                    ELSE 0
+                END AS IsExpired
+            FROM LiveSetup ls
+            LEFT JOIN LiveSetupState lss
+                ON lss.Token = ls.Token
+            WHERE ls.Token = %s
+            LIMIT 1
+        """, (token,))
+
+        setup = cur.fetchone()
+
+        setup_active = bool(
+            setup
+            and setup["Active"]
+            and not setup["IsExpired"]
+        )
+
+        if setup and setup["Active"] and not setup_active:
+            cur.execute("""
+                UPDATE LiveSetup
+                SET Active = FALSE,
+                    UpdatedAt = NOW()
+                WHERE Token = %s
+            """, (token,))
+
+            cur.execute("""
+                DELETE FROM LiveSetupState
+                WHERE Token = %s
+            """, (token,))
+
+            conn.commit()
+
+        return {
+            "match_id": None,
+            "status": None,
+            "setup_active": setup_active
+        }
+
+    except Exception as e:
+        conn.rollback()
+        return {"error": str(e)}
+
+    finally:
+        conn.close()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -666,6 +1402,10 @@ async def delete_last_point(request: Request):
             return {"error": "No button id"}
 
         cur.callproc("SP_DeleteLastPointPadel", (button_id,))
+
+        check_match_completed(cur, data["match_id"])
+
+        
         conn.commit()
 
         return {"status": "ok"}
@@ -691,11 +1431,6 @@ async def delete_last_point(request: Request):
 
 scheduler = BackgroundScheduler()
 
-scheduler.add_job(
-    pause_inactive_matches,
-    "interval",
-    minutes=1
-)
 
 scheduler.add_job(
     close_finished_matches,
@@ -705,7 +1440,7 @@ scheduler.add_job(
 
 scheduler.start()
 
-
+print("✅ Scheduler started", flush=True)
 # =====================================================
 # WEBSOCKET
 # =====================================================
@@ -761,11 +1496,44 @@ def get_match_token(match_id: int):
 # ===============================
 # HELPER
 # ===============================
+
+
+
 def get_match_data(cur, button_id):
+
+
+ # =====================================
+    # CORPORATE BUTTON
+    # =====================================
+    cur.execute("""
+        SELECT
+            ID as match_id,
+            CASE
+                WHEN Team1ButtonID = %s THEN 'home'
+                WHEN Team2ButtonID = %s THEN 'away'
+            END as team
+        FROM MatchHeader
+        WHERE Status IN ('Live','Paused','ManualPaused','FinishedPending')
+        AND (%s IN (Team1ButtonID, Team2ButtonID))
+        ORDER BY ID DESC
+        LIMIT 1
+    """, (button_id, button_id, button_id))
+
+    row = cur.fetchone()
+
+    if row:
+        return {
+            "match_id": row["match_id"],
+            "team": row["team"]
+        }
+    
+
+    # =====================================
+    # NORMAL PLAYER FLIC
+    # =====================================
     cur.execute("""
         SELECT
             mh.ID as match_id,
-            mt.StoredProcedureName,
             mp.PlayerNumber,
             (
                 SELECT COUNT(*)
@@ -775,7 +1543,6 @@ def get_match_data(cur, button_id):
         FROM Users u
         JOIN MatchPlayers mp ON mp.PlayerID = u.ID
         JOIN MatchHeader mh ON mh.ID = mp.MatchID
-        JOIN MatchType mt ON mt.ID = mh.MatchTypeID
         WHERE u.ButtonID = %s
         AND mh.Status IN ('Live','Paused','ManualPaused','FinishedPending')
         ORDER BY mh.ID DESC
@@ -783,18 +1550,70 @@ def get_match_data(cur, button_id):
     """, (button_id,))
 
     row = cur.fetchone()
-    if not row:
-        return None
 
-    if row["total_players"] == 2:
-        is_home = 1 if row["PlayerNumber"] == 1 else 0
-    else:
-        is_home = 1 if row["PlayerNumber"] in (1, 2) else 0
+    if row:
 
-    return {
-        "match_id": row["match_id"],
-        "team": "home" if is_home else "away"
-    }
+        if row["total_players"] == 2:
+            is_home = row["PlayerNumber"] == 1
+        else:
+            is_home = row["PlayerNumber"] in (1, 2)
+
+        return {
+            "match_id": row["match_id"],
+            "team": "home" if is_home else "away"
+        }
+
+    # =====================================
+    # TOURNAMENT FLIC
+    # =====================================
+    cur.execute("""
+        SELECT
+            mh.ID as match_id,
+            CASE
+                WHEN tg.HomeFlicID = %s THEN 'home'
+                ELSE 'away'
+            END as team
+        FROM TournamentGroups tg
+        JOIN MatchHeader mh
+            ON mh.PublicToken = tg.ScreenToken
+        WHERE (
+            tg.HomeFlicID = %s
+            OR tg.AwayFlicID = %s
+        )
+        AND mh.Status IN (
+            'Live',
+            'Paused',
+            'ManualPaused',
+            'FinishedPending'
+        )
+        ORDER BY mh.ID DESC
+        LIMIT 1
+    """, (
+        button_id,
+        button_id,
+        button_id
+    ))
+
+    row = cur.fetchone()
+
+    if row:
+        return {
+            "match_id": row["match_id"],
+            "team": row["team"]
+        }
+
+    return None
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -804,115 +1623,192 @@ def get_match_data(cur, button_id):
 async def webhook_point(request: Request):
     conn = get_conn()
     cur = conn.cursor()
+
     try:
         print("ENDPOINT: POINT", flush=True)
 
         button_id = request.headers.get("button-serial-number")
+
+
+        button_name = request.headers.get("button-name")
+
+      
+
         if not button_id:
             return {"error": "No button id"}
 
+        # =====================================
+        # 1. FIND MATCH (SPILLER ELLER TURNERING)
+        # =====================================
         data = get_match_data(cur, button_id)
 
-        # 🔥 TILFØJET: altid tjek og broadcast
+        print("MATCH DATA:", data, flush=True)
+
+        if data:
+            is_home = 1 if data["team"] == "home" else 0
+
+            print(
+                "SP_InsertScore",
+                button_id,
+                is_home,
+                flush=True
+            )
+
+            cur.callproc(
+                "SP_InsertScore",
+                (
+                    button_id,
+                    "single",
+                    is_home
+                )
+            )
+
+            check_match_completed(cur, data["match_id"])
+            
+            conn.commit()
+
+            return {
+                "status": "ok"
+            }
+
+        # =====================================
+        # 2. FINDES KNAPPEN PÅ EN BRUGER?
+        # =====================================
         cur.execute("""
-            SELECT Navn
+            SELECT ID, Navn
             FROM Users
             WHERE ButtonID = %s
         """, (button_id,))
+
         user = cur.fetchone()
 
-        if not user:
-            print("BROADCAST: pairing", flush=True)
-            broadcast_flic(button_id)
-            return {"status": "pairing"}
-        else:
-            print("BROADCAST: known", user["Navn"], flush=True)
-            broadcast_known(button_id, user["Navn"])
+        print("USER:", user, flush=True)
 
-        # 🔥 Hvis ingen match → stop efter broadcast
-        if not data:
-            return {"status": "known_no_match"}
+        if user:
+            print("🔥 USER FOUND", user, flush=True)
+            
+            broadcast_known(
+                button_id,
+                user["ID"],
+                user["Navn"]
+            )
 
-        print("ENDPOINT: SP_InsertScore", flush=True)
+            return {
+                "status": "known_no_match"
+            }
 
-        is_home = 1 if data["team"] == "home" else 0
+        cur.execute("""
+            SELECT Description
+            FROM CorporateButtons
+            WHERE ButtonID = %s
+            LIMIT 1
+        """, (button_id,))
 
-        cur.callproc(
-            "SP_InsertScore",
-            (button_id, "single", is_home)
-        )
+        corp = cur.fetchone()
+        print("CORPORATE:", corp, flush=True)
 
-        conn.commit()
-        return {"status": "ok"}
+        if corp:
+            broadcast_corporate(
+                button_id,
+                corp["Description"]
+            )
+            return {
+                "status": "corporate"
+            }
+
+        # =====================================
+        # 3. UKENDT KNAP -> PAIRING
+        # =====================================
+        print("BROADCAST: pairing", flush=True)
+
+        broadcast_flic(button_id)
+
+        return {
+            "status": "pairing"
+        }
 
     except Exception as e:
+        print("ERROR:", str(e), flush=True)
+
         conn.rollback()
-        return {"error": str(e)}
+
+        return {
+            "error": str(e)
+        }
 
     finally:
         conn.close()
 
 
 
+
+# ---------- DELETE POINT ----------
 @app.post("/webhook_delete_point")
 async def webhook_delete_point(request: Request):
     conn = get_conn()
     cur = conn.cursor()
+
     try:
         button_id = request.headers.get("button-serial-number")
+
         if not button_id:
             return {"error": "No button id"}
 
+        # Samme flow som point
         data = get_match_data(cur, button_id)
+
         if not data:
             cur.execute("""
                 SELECT Navn
                 FROM Users
                 WHERE ButtonID = %s
             """, (button_id,))
+
             user = cur.fetchone()
+
             if user:
                 broadcast_known(button_id, user["Navn"])
                 return {"status": "known"}
+
+            cur.execute("""
+                SELECT Description
+                FROM CorporateButtons
+                WHERE ButtonID = %s
+                LIMIT 1
+            """, (button_id,))
+
+            corp = cur.fetchone()
+
+            if corp:
+                broadcast_corporate(button_id, corp["Description"])
+                return {"status": "corporate"}
+
             broadcast_flic(button_id)
             return {"status": "pairing"}
 
-        print("MATCH ID:", data["match_id"], flush=True)
         print("ENDPOINT: DELETE", flush=True)
+        print("MATCH:", data["match_id"], flush=True)
 
-        team = data["team"]  # 🔥 vigtigt: "home" eller "away"
-
-        cur.execute("""
-            UPDATE MatchDetailPoint
-            SET Deleted = 1
-            WHERE ID = (
-                SELECT ID FROM (
-                    SELECT ID
-                    FROM MatchDetailPoint
-                    WHERE MatchHeaderID = %s
-                    AND Deleted = 0
-                    AND (
-                        (%s = 'home' AND HomeTeamPoint > AwayTeamPoint)
-                        OR
-                        (%s = 'away' AND AwayTeamPoint > HomeTeamPoint)
-                    )
-                    ORDER BY ID DESC
-                    LIMIT 1
-                ) as tmp
-            )
-        """, (data["match_id"], team, team))
+        # Al logik flyttes til SQL
+        cur.callproc(
+            "SP_DeleteLastPointPadel",
+            (button_id,)
+        )
 
         conn.commit()
+
         return {"status": "ok"}
 
     except Exception as e:
         conn.rollback()
+        print("DELETE ERROR:", str(e), flush=True)
         return {"error": str(e)}
 
     finally:
         conn.close()
 
-    
+
+
 
 
 
@@ -979,8 +1875,63 @@ async def webhook_end_game(request: Request):
                 WHERE ID = %s
             """, (match_id,))
 
+            
+            cur.execute("""
+                SELECT TournamentID
+                FROM MatchHeader
+                WHERE ID = %s
+            """, (match_id,))
+
+            row = cur.fetchone()
+
+            if row and row["TournamentID"]:
+
+                tournament_id = row["TournamentID"]
+
+                cur.execute("""
+                    SELECT COUNT(*) AS Remaining
+                    FROM TournamentMatches tm
+                    JOIN MatchHeader mh
+                        ON mh.ID = tm.MatchID
+                    WHERE tm.TournamentID = %s
+                    AND tm.Stage = 'group'
+                    AND (
+                         mh.ID IS NULL
+                         OR mh.Status <> 'Closed'
+                    )
+                """, (tournament_id,))
+
+                remaining = cur.fetchone()["Remaining"]
+
+                if remaining == 0:
+                    generate_placement_matches(cur, tournament_id)
+
             conn.commit()
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+            
+
+            # 🔥 NEW: generate KPI cache
+            calculate_kpi(match_id)
+            
             # reset
             hold_state["home"] = 0
             hold_state["away"] = 0
@@ -1046,27 +1997,47 @@ def get_matchtypes():
 
 
 
+
 @app.get("/recent-matches")
-def recent_matches():
+@app.get("/player-matches/{player_id}")
+def recent_matches(player_id: int = None):
     conn = get_conn()
     cur = conn.cursor()
     try:
-        cur.execute("""
-            SELECT ID, MatchTypeID
-            FROM MatchHeader
-            WHERE Status = 'Closed'
-            ORDER BY ID DESC
-            LIMIT 20
-        """)
-        matches = cur.fetchall()
+        if player_id is not None:
+            cur.execute("""
+                SELECT DISTINCT
+                    mh.ID,
+                    mh.MatchTypeID,
+                    mh.Status,
+                    mh.IsCompleted
+                FROM MatchHeader mh
+                JOIN MatchPlayers mp
+                    ON mp.MatchID = mh.ID
+                WHERE mp.PlayerID = %s
+                ORDER BY mh.ID DESC
+            """, (player_id,))
+        else:
+            cur.execute("""
+                SELECT
+                    ID,
+                    MatchTypeID,
+                    Status,
+                    IsCompleted
+                FROM MatchHeader
+                WHERE Status = 'Closed'
+                ORDER BY ID DESC
+                LIMIT 20
+            """)
 
+        matches = cur.fetchall()
         result = []
 
         for m in matches:
             match_id = m["ID"]
             match_type_id = m["MatchTypeID"]
 
-            # 🏓 BORDTENNIS (uændret)
+            # 🏓 BORDTENNIS (FIXED)
             if match_type_id == 6:
                 cur.execute("""
                     SELECT 
@@ -1078,10 +2049,11 @@ def recent_matches():
                     AND Deleted = 0
                     ORDER BY ID
                 """, (match_id,))
-                rows = cur.fetchall()
 
+                rows = cur.fetchall()
                 sets_formatted = []
 
+                # 🔥 find set = rækken før ClosedRow
                 for i in range(1, len(rows)):
                     if rows[i]["ClosedRow"] == 1:
                         prev = rows[i - 1]
@@ -1099,7 +2071,7 @@ def recent_matches():
                     if int(s.split("-")[1]) > int(s.split("-")[0])
                 )
 
-            # 🎾 PADEL / TENNIS (FIXET MED TIEBREAK)
+            # 🎾 PADEL / TENNIS (UÆNDRET)
             else:
                 cur.execute("""
                     SELECT 
@@ -1110,52 +2082,83 @@ def recent_matches():
                     WHERE MatchHeaderID = %s
                     ORDER BY SetNo
                 """, (match_id,))
+
                 sets = cur.fetchall()
 
-                sets_formatted = []
+
+                home_sets = 0
+                away_sets = 0
 
                 for s in sets:
                     home = s["HomeGames"]
                     away = s["AwayGames"]
 
-                    # 🔥 TIEBREAK HÅNDTERING
-                    if home == 6 and away == 6:
-                        cur.execute("""
-                            SELECT HomeTeamPoint, AwayTeamPoint
-                            FROM MatchDetailPoint
-                            WHERE MatchHeaderID = %s
-                            AND SetNo = %s
-                            AND Deleted = 0
-                            ORDER BY ID DESC
-                            LIMIT 1
-                        """, (match_id, s["SetNo"]))
-
-                        last = cur.fetchone()
-
-                        home_tb = last["HomeTeamPoint"] if last else 0
-                        away_tb = last["AwayTeamPoint"] if last else 0
-
-                        if home_tb > away_tb:
-                            sets_formatted.append("7-6")
-                        elif away_tb > home_tb:
-                            sets_formatted.append("6-7")
-                        else:
-                            sets_formatted.append("6-6")
-
+                    if home > away:
+                        home_sets += 1
+                    elif away > home:
+                        away_sets += 1
                     else:
-                        sets_formatted.append(f"{home}-{away}")
+                        # 🔥 6-6 → afgøres af tiebreak
+                        cur.execute(
+                            "SELECT HomeTeamPoint, AwayTeamPoint FROM MatchDetailPoint WHERE MatchHeaderID = %s AND Deleted = 0 AND HomeGame = 6 AND AwayGame = 6 ORDER BY ID DESC LIMIT 1",
+                            (match_id,)
+                        )
+                        tb = cur.fetchone()
 
-                home_sets = sum(
-                    1 for s in sets_formatted
-                    if int(s.split("-")[0]) > int(s.split("-")[1])
-                )
+                        if tb:
+                            if tb["HomeTeamPoint"] > tb["AwayTeamPoint"]:
+                                home_sets += 1
+                            else:
+                                away_sets += 1
 
-                away_sets = sum(
-                    1 for s in sets_formatted
-                    if int(s.split("-")[1]) > int(s.split("-")[0])
-                )
-    
-        # 🔥 timestamp
+
+
+
+
+
+
+
+
+
+
+
+
+
+                
+
+                sets_formatted = []
+
+                for s in sets:
+                    score = str(s["HomeGames"]) + "-" + str(s["AwayGames"])
+
+                    if s["HomeGames"] == 6 and s["AwayGames"] == 6:
+                        cur.execute(
+                            "SELECT HomeTeamPoint, AwayTeamPoint FROM MatchDetailPoint WHERE MatchHeaderID = %s AND Deleted = 0 AND HomeGame = 6 AND AwayGame = 6 AND ClosedRow = 0 ORDER BY ID DESC LIMIT 1",
+                            (match_id,)
+                        )
+                        tb = cur.fetchone()
+
+                        if tb:
+                            home_tb = tb["HomeTeamPoint"] if tb["HomeTeamPoint"] else 0
+                            away_tb = tb["AwayTeamPoint"] if tb["AwayTeamPoint"] else 0
+                            score = score + " (" + str(home_tb) + "-" + str(away_tb) + ")"
+
+                    sets_formatted.append(score)
+
+
+
+
+
+
+
+
+
+
+
+
+
+            
+            # 🔥 timestamp
             cur.execute("""
                 SELECT Timestamp
                 FROM MatchDetailPoint
@@ -1163,7 +2166,8 @@ def recent_matches():
                 AND Deleted = 0
                 ORDER BY ID DESC
                 LIMIT 1
-    """, (match_id,))
+            """, (match_id,))
+
             last = cur.fetchone() or {}
 
             # 🔥 spillere
@@ -1174,32 +2178,34 @@ def recent_matches():
                 WHERE mp.MatchID = %s
                 ORDER BY mp.PlayerNumber
             """, (match_id,))
-    players = cur.fetchall()
 
-                if len(players) == 2:
-                    home = [{
-                        "name": players[0]["Navn"],
-                        "playerid": players[0]["PlayerID"]
-                    }]
-                    away = [{
-                        "name": players[1]["Navn"],
-                        "playerid": players[1]["PlayerID"]
-                    }]
-                else:
-                    home = [
-                        {
-                            "name": p["Navn"],
-                            "playerid": p["PlayerID"]
-                        }
-                        for p in players if p["PlayerNumber"] in (1, 2)
+            players = cur.fetchall()
+
+            if len(players) == 2:
+                home = [{
+                    "name": players[0]["Navn"],
+                    "playerid": players[0]["PlayerID"]
+                }]
+                away = [{
+                    "name": players[1]["Navn"],
+                    "playerid": players[1]["PlayerID"]
+                }]
+            else:
+                home = [
+                    {
+                        "name": p["Navn"],
+                        "playerid": p["PlayerID"]
+                    }
+                    for p in players if p["PlayerNumber"] in (1, 2)
                 ]
-                    away = [
-                        {
-                            "name": p["Navn"],
-                            "playerid": p["PlayerID"]
-                        }
-                        for p in players if p["PlayerNumber"] in (3, 4)
-                    ]
+
+                away = [
+                    {
+                        "name": p["Navn"],
+                        "playerid": p["PlayerID"]
+                    }
+                    for p in players if p["PlayerNumber"] in (3, 4)
+                ]
 
             result.append({
                 "id": match_id,
@@ -1209,10 +2215,12 @@ def recent_matches():
                 "awaySet": away_sets,
                 "sets": sets_formatted,
                 "playedAt": last.get("Timestamp") or "",
-                "matchTypeId": match_type_id
+                "matchTypeId": match_type_id,
+                "status": m["Status"],
+                "isCompleted": m["IsCompleted"]
             })
 
-        return result 
+        return result
 
     except Exception as e:
         print("ERROR recent-matches:", e, flush=True)
@@ -1221,7 +2229,83 @@ def recent_matches():
     finally:
         conn.close()
 
-    
+
+
+
+@app.get("/player-groups/{group_id}/matches")
+def get_group_matches(group_id: int):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        # Hent alle medlemmer af gruppen
+        cur.execute("""
+            SELECT PlayerID
+            FROM PlayerGroupMembers
+            WHERE GroupID = %s
+        """, (group_id,))
+
+        members = cur.fetchall()
+        group_player_ids = {
+            int(member["PlayerID"])
+            for member in members
+        }
+
+    except Exception as e:
+        print("ERROR get_group_matches:", e, flush=True)
+        return {"error": str(e)}
+
+    finally:
+        conn.close()
+
+    # Ingen medlemmer = ingen kampe
+    if not group_player_ids:
+        return []
+
+    # Hent kampe for gruppens medlemmer
+    matches_by_id = {}
+
+    for player_id in group_player_ids:
+        player_matches = recent_matches(player_id)
+
+        if not isinstance(player_matches, list):
+            continue
+
+        for match in player_matches:
+            matches_by_id[match["id"]] = match
+
+    # Behold kun kampe, hvor ALLE deltagere er gruppemedlemmer
+    group_matches = []
+
+    for match in matches_by_id.values():
+        players = (
+            match.get("homePlayers", [])
+            + match.get("awayPlayers", [])
+        )
+
+        match_player_ids = {
+            int(player["playerid"])
+            for player in players
+            if player.get("playerid") is not None
+        }
+
+        # Kampen skal have deltagere, og alle skal være i gruppen
+        if match_player_ids and match_player_ids.issubset(group_player_ids):
+            group_matches.append(match)
+
+    # Nyeste kampe først
+    return sorted(
+        group_matches,
+        key=lambda match: match["id"],
+        reverse=True
+    )
+
+
+
+
+
+
+
 @app.get("/match-points/{match_id}")
 def get_match_points(match_id: int):
     conn = get_conn()
@@ -1232,9 +2316,12 @@ def get_match_points(match_id: int):
               MatchHeaderID,
               SetNo,
               GameNo,
-              HomeTeamPoint,
-              AwayTeamPoint,
-              Winner
+              HomeTeamPoint AS homePoint ,
+              AwayTeamPoint AS awayPoint,
+              Winner,
+              HomeGame AS homeGame,
+              Awaygame AS awayGame,
+              GameType AS gameType
             FROM MatchGamesSet
             WHERE MatchHeaderID = %s
             ORDER BY SetNo, GameNo;
@@ -1257,9 +2344,12 @@ def get_match_points(match_id: int):
             sets[set_no][game_no].append({
                 # ❌ ID og Timestamp findes ikke i view → fjernet
                 "team": r["Winner"],  # ✅ brug direkte fra view
-                "homePoint": r["HomeTeamPoint"],
-                "awayPoint": r["AwayTeamPoint"]
-            })
+                "homePoint": r["homePoint"],
+                "awayPoint": r["awayPoint"],
+                "homeGame": r["homeGame"],
+                "awayGame": r["awayGame"],
+                "gameType": r["gameType"]
+                })
 
         return sets
 
@@ -1370,23 +2460,54 @@ def read_KPI():
 
 
 
+
+
+
+
+class TeamInput(BaseModel):
+    name: str
+    players: list[int]
+
 class TournamentCreate(BaseModel):
     name: str
+    matchTypeId: int 
     mode: str
     matchType: str
     duration: Optional[int] = None
     rounds: Optional[int] = None
-    players: List[int]
+    players: Optional[List[int]] = None
+    teams: Optional[List[TeamInput]] = None
     createdBy: int
+    groupCount: Optional[int] = 2
 
 
-
-@app.post("/tournaments") 
+@app.post("/tournaments")
 def create_tournament(data: TournamentCreate):
     conn = get_conn()
     cur = conn.cursor()
     try:
-        # 🔥 Opret tournament
+        # 🔥 1. GET matchtype info
+        cur.execute("""
+            SELECT PlayerPerTeamDefault
+            FROM MatchType
+            WHERE ID = %s
+        """, (data.matchTypeId,))
+        
+        mt = cur.fetchone()
+        if not mt:
+            return {"error": "Invalid match type"}
+
+        players_per_team = mt["PlayerPerTeamDefault"]
+        group_count = data.groupCount or 2
+
+        # 🔥 VALIDATION
+        if players_per_team == 1 and not data.players:
+            return {"error": "players missing"}
+
+        if players_per_team > 1 and not data.teams:
+            return {"error": "teams missing"}
+
+        # 🔥 2. CREATE TOURNAMENT
         cur.execute("""
             INSERT INTO Tournaments (
                 Name,
@@ -1397,57 +2518,60 @@ def create_tournament(data: TournamentCreate):
                 TotalRounds,
                 Status,
                 CreatedBy,
-                CreatedAt
+                CreatedAt,
+                GroupCount
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())
+            VALUES (%s, %s, %s, %s, %s, %s, 'pending', %s, NOW(), %s)
         """, (
             data.name,
-            "padel",
+            data.matchTypeId,
             data.mode,
             data.matchType,
             data.duration,
             data.rounds,
-            "pending",
-            data.createdBy
+            data.createdBy,
+            group_count
         ))
 
         tournament_id = cur.lastrowid
 
-        # 🔥 tilføj spillere til tournament
-        for player_id in data.players:
-            cur.execute("""
-                INSERT INTO TournamentPlayers (TournamentId, PlayerId)
-                VALUES (%s, %s)
-            """, (tournament_id, player_id))
-
-        # 🔥 GENERATE MATCHES (2v2)
-        players = data.players
-        round_number = 1
-
-        for i in range(0, len(players), 4):
-            group = players[i:i+4]
-
-            if len(group) < 4:
-                continue
-
-            # 🔥 opret match
-            cur.execute("""
-                INSERT INTO TournamentMatches (TournamentID, Round, Status, CreatedAt)
-                VALUES (%s, %s, 'pending', NOW())
-            """, (tournament_id, round_number))
-
-            tm_id = cur.lastrowid
-
-            # 🔥 indsæt spillere i match
-            position = 1
-            for p in group:
+        # =====================================================
+        # 🔥 SINGLE PLAYER MODE
+        # =====================================================
+        if players_per_team == 1:
+            for player_id in data.players:
                 cur.execute("""
-                    INSERT INTO TournamentMatchPlayers (TournamentMatchId, TournamentID, PlayerId, Position)
-                    VALUES (%s, %s, %s, %s)
-                """, (tm_id, tournament_id, p, position))
-                position += 1
+                    INSERT INTO TournamentPlayers (TournamentId, PlayerId)
+                    VALUES (%s, %s)
+                """, (tournament_id, player_id))
 
-            round_number += 1
+        # =====================================================
+        # 🔥 TEAM MODE
+        # =====================================================
+        else:
+            team_ids = []
+
+            for i, team in enumerate(data.teams):
+                cur.execute("""
+                    INSERT INTO TournamentTeams (TournamentID, Name, Seed)
+                    VALUES (%s, %s, %s)
+                """, (
+                    tournament_id,
+                    team.name,
+                    i + 1
+                ))
+
+                team_id = cur.lastrowid
+                team_ids.append(team_id)
+
+                for pos, player_id in enumerate(team.players):
+                    cur.execute("""
+                        INSERT INTO TournamentTeamPlayers 
+                        (TournamentTeamID, PlayerID, Position)
+                        VALUES (%s, %s, %s)
+                    """, (team_id, player_id, pos + 1))
+
+            generate_groups_and_matches(cur, tournament_id, team_ids, group_count)
 
         conn.commit()
 
@@ -1468,54 +2592,1406 @@ def create_tournament(data: TournamentCreate):
 
 
 
-@app.post("/tournament/start-match/{tm_id}")
-def start_tournament_match(tm_id: int):
+
+
+@app.get("/api/test-kpi/{match_id}")
+def test_kpi(match_id: int):
     conn = get_conn()
     cur = conn.cursor()
+
     try:
-        # 🔥 hent spillere fra match (IKKE tournament)
         cur.execute("""
-            SELECT PlayerId
-            FROM TournamentMatchPlayers
-            WHERE TournamentMatchId = %s
-            ORDER BY Position
-        """, (tm_id,))
+            SELECT *
+            FROM MatchKpi
+            WHERE MatchHeaderID = %s
+        """, (match_id,))
 
-        players = [r["PlayerId"] for r in cur.fetchall()]
+        row = cur.fetchone()
 
-        if len(players) < 2:
-            return {"error": "Not enough players in match"}
+        if not row:
+            return {"error": "No KPI data"}
 
-        # 🔥 opret match
+        return row
+
+    finally:
+        cur.close()
+        conn.close()
+
+
+
+
+
+
+
+
+
+@app.post("/flic-webhook-tournament")
+async def flic_webhook_tournament(request: Request):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        try:
+            data = await request.json()
+        except:
+            data = {}
+
+        button_id = request.headers.get("button-serial-number")
+
+        if not button_id:
+            return {"error": "No button id"}
+
+        # 🔥 find aktiv turnering (eller hardcode hvis kun 1)
         cur.execute("""
-            INSERT INTO MatchHeader (Status, StartedAt, Timestamp)
-            VALUES ('Live', NOW(), NOW())
+            SELECT ID
+            FROM Tournaments
+            WHERE Status = 'active'
+            ORDER BY ID DESC
+            LIMIT 1
         """)
+        t = cur.fetchone()
 
-        match_id = cur.lastrowid
+        if not t:
+            return {"status": "no_active_tournament"}
 
-        # 🔥 indsæt spillere i match
-        for i, p in enumerate(players, start=1):
-            cur.execute("""
-                INSERT INTO MatchPlayers (MatchID, PlayerID, PlayerNumber, Timestamp)
-                VALUES (%s, %s, %s, NOW())
-            """, (match_id, p, i))
+        tournament_id = t["ID"]
 
-        # 🔥 link til tournament match
+        # 🔥 find group + team
         cur.execute("""
-            UPDATE TournamentMatches
-            SET MatchID = %s,
-                Status = 'live'
-            WHERE ID = %s
-        """, (match_id, tm_id))
+            SELECT 
+                GroupName,
+                CASE 
+                    WHEN HomeFlicID = %s THEN 'home'
+                    WHEN AwayFlicID = %s THEN 'away'
+                END as team
+            FROM TournamentFlics
+            WHERE TournamentID = %s
+            AND (HomeFlicID = %s OR AwayFlicID = %s)
+            LIMIT 1
+        """, (button_id, button_id, tournament_id, button_id, button_id))
+
+        mapping = cur.fetchone()
+
+        if not mapping:
+            return {"status": "unknown_flic"}
+
+        group_name = mapping["GroupName"]
+        team = mapping["team"]
+
+        # 🔥 find aktiv kamp i gruppen
+        cur.execute("""
+            SELECT ID
+            FROM MatchHeader
+            WHERE GroupName = %s
+            AND Status = 'Live'
+            ORDER BY ID DESC
+            LIMIT 1
+        """, (group_name,))
+
+        match = cur.fetchone()
+
+        if not match:
+            return {"status": "no_active_match"}
+
+        is_home = 1 if team == "home" else 0
+
+        cur.callproc(
+            "SP_InsertScore",
+            (button_id, "single", is_home)
+        )
 
         conn.commit()
 
-        return {"match_id": match_id}
+        return {"status": "ok"}
 
     except Exception as e:
         conn.rollback()
         return {"error": str(e)}
 
     finally:
+        conn.close()
+
+
+# =====================================================
+# TOKENS
+# =====================================================
+@app.get("/api/tokens")
+def get_tokens():
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT PublicToken,
+                   DefaultMatchTypeID,
+                   ClubID,
+                   PublicToken,
+                   EXISTS (
+                       SELECT 1
+                       FROM CorporateButtons cb
+                       WHERE cb.PublicToken = c.PublicToken
+                       AND cb.Active = 1
+                    ) AS IsCorporate
+            FROM CustomerClub AS c
+            WHERE IsActive = 1
+        """)
+        
+        rows = cur.fetchall()
+
+        return rows
+
+    except Exception as e:
+        print("ERROR tokens:", e)
+        return []
+    finally:
+        conn.close()
+
+
+def generate_groups_and_matches(cur, tournament_id, team_ids, group_count):
+    import random
+
+    random.shuffle(team_ids)
+
+    groups = [[] for _ in range(group_count)]
+
+    for i, team in enumerate(team_ids):
+        groups[i % group_count].append(team)
+
+    def round_robin(teams, group_no):
+        teams = teams[:]
+
+        if len(teams) % 2:
+            teams.append(None)
+
+        rounds = len(teams) - 1
+
+        for round_no in range(rounds):
+
+            for i in range(len(teams) // 2):
+                home = teams[i]
+                away = teams[-1 - i]
+            
+                if home and away:
+                    cur.execute("""
+                        INSERT INTO TournamentMatches (
+                            TournamentID,
+                            HomeTeamID,
+                            AwayTeamID,
+                            Round,
+                            Stage,
+                            GroupNo,
+                            Status,
+                            CreatedAt
+                        )
+                       VALUES (%s, %s, %s, %s, %s, %s, 'pending', NOW())
+                   """, (
+                       tournament_id,
+                       home,
+                       away,
+                       round_no + 1,
+                       "group",
+                       group_no
+                   ))
+          
+            teams = (
+                [teams[0]]
+                + [teams[-1]]
+                + teams[1:-1]
+          )
+
+
+
+
+
+   
+
+    for index, group in enumerate(groups):
+        group_no = index + 1
+        group_name = chr(65 + index)
+
+        round_robin(group, group_no)
+
+        for team_id in group:
+            cur.execute("""
+                UPDATE TournamentTeams
+                SET GroupName = %s
+                WHERE ID = %s
+            """, (group_name, team_id))
+
+
+@app.get("/tournaments")
+def get_tournaments():
+    conn = get_conn()
+    cur = conn.cursor()
+
+    cur.execute("""
+        SELECT
+            ID as id,
+            Name as name
+        FROM Tournaments
+        ORDER BY ID DESC
+    """)
+
+    rows = cur.fetchall()
     conn.close()
+
+    return rows
+
+
+@app.get("/tournaments/{tournament_id}/plan")
+def get_tournament_plan(tournament_id: int):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    cur.execute("""
+        
+        SELECT
+            tm.ID,
+            tm.GroupNo,
+            tm.MatchID,
+            tm.Stage,
+            tm.Round,
+            ht.Name AS HomeTeam,
+            at.Name AS AwayTeam,
+            msa.HomeTeamPoint AS HomeScore,
+            msa.AwayTeamPoint AS AwayScore,
+            mh.Status
+        FROM TournamentMatches tm
+        LEFT JOIN TournamentTeams ht
+        ON ht.ID = tm.HomeTeamID
+        LEFT JOIN TournamentTeams at
+        ON at.ID = tm.AwayTeamID
+        LEFT JOIN MatchesScoreActual msa
+        ON msa.MatchHeaderID = tm.MatchID
+        LEFT JOIN MatchHeader mh
+        ON mh.ID = tm.MatchID
+        WHERE tm.TournamentID = %s
+        ORDER BY tm.GroupNo, tm.Round, tm.ID
+
+
+        
+    """, (tournament_id,))
+
+    rows = cur.fetchall()
+    conn.close()
+
+    return rows
+
+
+class TournamentGroupCreate(BaseModel):
+    group: str
+    screenToken: str | None = None
+    homeFlic: str | None = None
+    awayFlic: str | None = None
+
+
+@app.post("/tournaments/{tournament_id}/groups")
+def create_tournament_groups(
+    tournament_id: int,
+    groups: list[TournamentGroupCreate]
+):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        for g in groups:
+            cur.execute("""
+                INSERT INTO TournamentGroups (
+                    TournamentID,
+                    GroupName,
+                    ScreenToken,
+                    HomeFlicID,
+                    AwayFlicID
+                )
+                VALUES (%s,%s,%s,%s,%s)
+            """, (
+                tournament_id,
+                g.group,
+                g.screenToken,
+                g.homeFlic,
+                g.awayFlic
+            ))
+
+        conn.commit()
+
+        return {"success": True}
+
+    except Exception as e:
+        conn.rollback()
+        return {"error": str(e)}
+
+    finally:
+        conn.close()
+
+
+
+@app.get("/tournaments/{tournament_id}/full-view")
+def get_full_view_v2(tournament_id: int):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    # Hold
+    cur.execute("""
+        SELECT
+            ID as TeamID,
+            Name,
+            GroupName
+        FROM TournamentTeams
+        WHERE TournamentID = %s
+    """, (tournament_id,))
+
+    teams = cur.fetchall()
+
+    stats = {}
+
+    for t in teams:
+        stats[t["TeamID"]] = {
+            "TeamID": t["TeamID"],
+            "Name": t["Name"],
+            "GroupName": t["GroupName"],
+            "Played": 0,
+            "Wins": 0,
+            "Draws": 0,
+            "GoalsScored": 0,
+            "GoalsAgainst": 0,
+            "Points": 0
+        }
+
+    # Spillede kampe
+    cur.execute("""
+        SELECT
+            tm.HomeTeamID,
+            tm.AwayTeamID,
+            msa.HomeTeamPoint,
+            msa.AwayTeamPoint
+        FROM TournamentMatches tm
+        JOIN MatchHeader mh
+            ON mh.ID = tm.MatchID
+        JOIN MatchesScoreActual msa
+            ON msa.MatchHeaderID = mh.ID
+        WHERE tm.TournamentID = %s
+        AND mh.Status IN ('Finished','FinishedPending','Closed')
+    """, (tournament_id,))
+
+    matches = cur.fetchall()
+
+    for m in matches:
+
+        home = stats.get(m["HomeTeamID"])
+        away = stats.get(m["AwayTeamID"])
+
+        if not home or not away:
+            continue
+
+        home_score = m["HomeTeamPoint"] or 0
+        away_score = m["AwayTeamPoint"] or 0
+
+        home["Played"] += 1
+        away["Played"] += 1
+
+        home["GoalsScored"] += home_score
+        home["GoalsAgainst"] += away_score
+
+        away["GoalsScored"] += away_score
+        away["GoalsAgainst"] += home_score
+
+        if home_score > away_score:
+            home["Wins"] += 1
+            home["Points"] += 2
+
+        elif away_score > home_score:
+            away["Wins"] += 1
+            away["Points"] += 2
+
+        else:
+            home["Draws"] += 1
+            away["Draws"] += 1
+
+            home["Points"] += 1
+            away["Points"] += 1
+
+    groups = {}
+
+    for team in stats.values():
+
+        group = team["GroupName"] or "A"
+
+        if group not in groups:
+            groups[group] = []
+
+        groups[group].append(team)
+
+    # Sortering
+    for group in groups:
+
+        groups[group].sort(
+            key=lambda t: (
+                t["Points"],
+                t["GoalsScored"] - t["GoalsAgainst"],
+                t["GoalsScored"]
+            ),
+            reverse=True
+        )
+
+    conn.close()
+
+    return {
+        "groups": groups,
+        "finals": []
+    }
+
+
+
+def generate_placement_matches(cur, tournament_id):
+
+
+    # Undgå dobbelt-oprettelse
+    cur.execute("""
+        SELECT COUNT(*) AS Cnt
+        FROM TournamentMatches
+        WHERE TournamentID = %s
+        AND Stage = 'placement'
+    """, (tournament_id,))
+
+    if cur.fetchone()["Cnt"] > 0:
+        return
+    
+    groups = get_group_standings(cur, tournament_id)
+
+    if "A" not in groups or "B" not in groups:
+        return
+
+    groupA = groups["A"]
+    groupB = groups["B"]
+
+    max_matches = min(len(groupA), len(groupB))
+
+    for i in range(max_matches):
+
+        # Finalen får højeste round
+        round_no = max_matches - i
+
+        group_no = 1 if i % 2 == 0 else 2
+        
+        cur.execute("""
+            INSERT INTO TournamentMatches (
+                TournamentID,
+                HomeTeamID,
+                AwayTeamID,
+                Round,
+                GroupNo,
+                Stage,
+                Status,
+                CreatedAt
+            )
+            VALUES (
+                %s,
+                %s,
+                %s,
+                %s,
+                %s,
+                'placement',
+                'pending',
+                NOW()
+            )
+        """, (
+            tournament_id,
+            groupA[i]["TeamID"],
+            groupB[i]["TeamID"],
+            round_no,
+            group_no
+        ))
+
+def get_group_standings(cur, tournament_id):
+
+    cur.execute("""
+        SELECT
+            ID as TeamID,
+            Name,
+            GroupName
+        FROM TournamentTeams
+        WHERE TournamentID = %s
+    """, (tournament_id,))
+
+    teams = cur.fetchall()
+
+    stats = {}
+
+    for t in teams:
+        stats[t["TeamID"]] = {
+            "TeamID": t["TeamID"],
+            "Name": t["Name"],
+            "GroupName": t["GroupName"],
+            "Played": 0,
+            "Wins": 0,
+            "Draws": 0,
+            "GoalsScored": 0,
+            "GoalsAgainst": 0,
+            "Points": 0
+        }
+
+    cur.execute("""
+        SELECT
+            tm.HomeTeamID,
+            tm.AwayTeamID,
+            msa.HomeTeamPoint,
+            msa.AwayTeamPoint
+        FROM TournamentMatches tm
+        JOIN MatchHeader mh
+            ON mh.ID = tm.MatchID
+        JOIN MatchesScoreActual msa
+            ON msa.MatchHeaderID = mh.ID
+        WHERE tm.TournamentID = %s
+        AND tm.Stage = 'group'
+        AND mh.Status = 'Closed'
+    """, (tournament_id,))
+
+    matches = cur.fetchall()
+
+    for m in matches:
+
+        home = stats[m["HomeTeamID"]]
+        away = stats[m["AwayTeamID"]]
+
+        hs = m["HomeTeamPoint"] or 0
+        aw = m["AwayTeamPoint"] or 0
+
+        home["Played"] += 1
+        away["Played"] += 1
+
+        home["GoalsScored"] += hs
+        home["GoalsAgainst"] += aw
+
+        away["GoalsScored"] += aw
+        away["GoalsAgainst"] += hs
+
+        if hs > aw:
+            home["Points"] += 2
+        elif aw > hs:
+            away["Points"] += 2
+        else:
+            home["Points"] += 1
+            away["Points"] += 1
+
+    groups = {}
+
+    for team in stats.values():
+
+        group = team["GroupName"]
+
+        if group not in groups:
+            groups[group] = []
+
+        groups[group].append(team)
+
+    for group in groups:
+
+        groups[group].sort(
+            key=lambda t: (
+                t["Points"],
+                t["GoalsScored"] - t["GoalsAgainst"],
+                t["GoalsScored"]
+            ),
+            reverse=True
+        )
+
+    return groups
+
+
+@app.post("/tournaments/{tournament_id}/generate-placement")
+def generate_placement(tournament_id: int):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        generate_placement_matches(cur, tournament_id)
+        conn.commit()
+
+        return {
+            "success": True
+        }
+
+    except Exception as e:
+        conn.rollback()
+        return {"error": str(e)}
+
+    finally:
+        conn.close()
+
+
+
+@app.get("/matches/{match_id}/timeline")
+def get_match_timeline(match_id: int):
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    # Match info
+    cur.execute("""
+        SELECT
+            tm.ID,
+            ht.Name AS HomeTeam,
+            at.Name AS AwayTeam,
+            A.HomeTeamPoint AS HomeScore,
+            A.AwayTeamPoint AS AwayScore
+        FROM TournamentMatches tm
+        LEFT JOIN TournamentTeams ht
+            ON ht.ID = tm.HomeTeamID
+        LEFT JOIN TournamentTeams at
+            ON at.ID = tm.AwayTeamID
+        LEFT JOIN MatchDetailPoint A
+            ON A.MatchHeaderID = tm.MatchID
+        WHERE tm.MatchID = %s
+        AND Deleted = 0
+        
+    """, (match_id,))
+    
+
+    match = cur.fetchone()
+
+    if not match:
+        return {
+            "success": False,
+            "message": "Match not found"
+        }
+
+    # Goals
+    cur.execute("""
+        SELECT
+            ID,
+            HomeTeamPoint,
+            AwayTeamPoint,
+            Timestamp AS CreatedAt
+        FROM MatchDetailPoint
+        WHERE MatchHeaderID = %s
+        AND Deleted = 0
+        ORDER BY Timestamp
+    """, (match_id,))
+
+    points = cur.fetchall()
+
+    timeline = []
+    first_time = None
+
+    previous_home = 0
+    previous_away = 0
+
+    for goal_number, p in enumerate(points, start=1):
+
+        if first_time is None:
+            first_time = p["CreatedAt"]
+
+        seconds = int(
+            (p["CreatedAt"] - first_time).total_seconds()
+        )
+
+        scoring_team = "home"
+
+        if p["AwayTeamPoint"] > previous_away:
+            scoring_team = "away"
+
+        timeline.append({
+            "goalNumber": goal_number,
+            "matchDetailPointId": p["ID"],
+            "scoreHome": p["HomeTeamPoint"],
+            "scoreAway": p["AwayTeamPoint"],
+            "scoringTeam": scoring_team,
+            "timestamp": p["CreatedAt"].isoformat(),
+            "seconds": seconds
+        })
+
+        previous_home = p["HomeTeamPoint"]
+        previous_away = p["AwayTeamPoint"]
+
+    return {
+        "success": True,
+        "matchId": match["ID"],
+        "homeTeam": match["HomeTeam"],
+        "awayTeam": match["AwayTeam"],
+        "homeScore": match["HomeScore"],
+        "awayScore": match["AwayScore"],
+        "goalCount": len(timeline),
+        "timeline": timeline
+    }
+
+
+
+
+# ---------- User groups ----------
+
+@app.get("/player-groups")
+def get_player_groups(club_id: int | None = None):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    if club_id is not None:
+        cur.execute("""
+            SELECT ID, Name, ClubID
+            FROM PlayerGroups
+            WHERE ClubID = %s
+            OR ClubID IS NULL
+            ORDER BY Name
+        """, (club_id,))
+    else:
+        cur.execute("""
+            SELECT ID, Name, ClubID
+            FROM PlayerGroups
+            ORDER BY Name
+        """)
+
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+class PlayerGroupCreate(BaseModel):
+    name: str
+    club_id: int | None = None
+
+
+
+@app.post("/player-groups")
+def create_player_group(data: PlayerGroupCreate):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        cur.execute("""
+            INSERT INTO PlayerGroups
+            (
+                Name,
+                ClubID
+            )
+            VALUES
+            (
+                %s,
+                %s
+            )
+        """, (
+            data.name,
+            data.club_id
+        ))
+
+        conn.commit()
+
+        return {
+            "id": cur.lastrowid,
+            "success": True
+        }
+
+    except Exception as e:
+        conn.rollback()
+        return {"error": str(e)}
+
+    finally:
+        conn.close()
+
+
+class PlayerGroupUpdate(BaseModel):
+    name: str
+
+
+@app.put("/player-groups/{group_id}")
+def update_player_group(group_id: int, data: PlayerGroupUpdate):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        cur.execute("""
+            UPDATE PlayerGroups
+            SET Name = %s
+            WHERE ID = %s
+        """, (
+            data.name,
+            group_id
+        ))
+        if cur.rowcount == 0:
+            return {"error": "Group not found"}
+        conn.commit()
+
+        return {
+            "success": True
+        }
+
+    except Exception as e:
+        conn.rollback()
+        return {
+            "error": str(e)
+        }
+
+    finally:
+        conn.close()
+
+
+
+@app.delete("/player-groups/{group_id}")
+def delete_player_group(group_id: int):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        cur.execute("""
+            DELETE
+            FROM PlayerGroups
+            WHERE ID = %s
+        """, (group_id,))
+
+        if cur.rowcount == 0:
+            return {"error": "Group not found"}
+        
+        conn.commit()
+
+        return {
+            "success": True
+        }
+
+    except Exception as e:
+        conn.rollback()
+        return {
+            "error": str(e)
+        }
+
+    finally:
+        conn.close()
+
+
+
+class PlayerGroupMember(BaseModel):
+    player_id: int
+    group_id: int
+
+
+@app.get("/users/{user_id}/groups")
+def get_user_groups(user_id: int):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        cur.execute("""
+            SELECT
+                pg.ID,
+                pg.Name,
+                pg.ClubID
+            FROM PlayerGroupMembers pgm
+            JOIN PlayerGroups pg
+                ON pg.ID = pgm.GroupID
+            WHERE pgm.PlayerID = %s
+            ORDER BY pg.Name
+        """, (user_id,))
+
+        return cur.fetchall()
+
+    except Exception as e:
+        return {
+            "error": str(e)
+        }
+
+    finally:
+        conn.close()
+
+
+
+@app.post("/users/{user_id}/groups/{group_id}")
+def add_user_to_group(user_id: int, group_id: int):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        cur.execute("""
+            INSERT IGNORE INTO PlayerGroupMembers
+            (
+                PlayerID,
+                GroupID
+            )
+            VALUES
+            (
+                %s,
+                %s
+            )
+        """, (
+            user_id,
+            group_id
+        ))
+
+        conn.commit()
+
+        return {
+            "success": True
+        }
+
+    except Exception as e:
+        conn.rollback()
+        return {
+            "error": str(e)
+        }
+
+    finally:
+        conn.close()
+
+
+
+@app.delete("/users/{user_id}/groups/{group_id}")
+def remove_user_from_group(user_id: int, group_id: int):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        cur.execute("""
+            DELETE
+            FROM PlayerGroupMembers
+            WHERE PlayerID = %s
+            AND GroupID = %s
+        """, (
+            user_id,
+            group_id
+        ))
+
+        conn.commit()
+
+        return {
+            "success": True
+        }
+
+    except Exception as e:
+        conn.rollback()
+        return {
+            "error": str(e)
+        }
+
+    finally:
+        conn.close()
+
+
+
+@app.get("/users")
+def read_users(group_id: int | None = None):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        if group_id is None:
+            cur.execute("""
+                SELECT
+                    ID as id,
+                    Navn as name,
+                    CONCAT('/avatars/', ID, '.png') as avatar,
+                    IF(ButtonID IS NULL, 0, 1) as has_flic
+                FROM Users
+                ORDER BY Navn
+            """)
+        
+        elif group_id == -1:
+           cur.execute("""
+               SELECT
+                   u.ID as id,
+                   u.Navn as name,
+                   CONCAT('/avatars/', u.ID, '.png') as avatar,
+                   IF(u.ButtonID IS NULL, 0, 1) as has_flic
+                FROM Users u
+                LEFT JOIN PlayerGroupMembers pgm
+                    ON pgm.PlayerID = u.ID
+                WHERE pgm.PlayerID IS NULL
+                ORDER BY u.Navn
+            """)
+        
+        
+        
+        
+        else:
+            cur.execute("""
+                SELECT DISTINCT
+                    u.ID as id,
+                    u.Navn as name,
+                    CONCAT('/avatars/', u.ID, '.png') as avatar,
+                    IF(u.ButtonID IS NULL, 0, 1) as has_flic
+                FROM Users u
+                JOIN PlayerGroupMembers pgm
+                    ON pgm.PlayerID = u.ID
+                WHERE pgm.GroupID = %s
+                ORDER BY u.Navn
+            """, (group_id,))
+        
+
+        rows = cur.fetchall()
+        return rows
+
+    except Exception as e:
+        return {
+            "error": str(e)
+        }
+
+    finally:
+        conn.close()
+
+
+@app.get("/club/{token}")
+def get_club(token: str):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    cur.execute("""
+        SELECT ClubName
+        FROM CustomerClub
+        WHERE PublicToken = %s
+        LIMIT 1
+    """, (token,))
+
+    row = cur.fetchone()
+    conn.close()
+
+    return {
+        "clubName": row["ClubName"] if row else ""
+    }
+
+
+
+
+class CorporateButtonCreate(BaseModel):
+    button_id: str
+    public_token: str
+    description: str
+
+
+class CorporateButtonCheck(BaseModel):
+    button_id: str
+
+
+@app.get("/corporate-buttons")
+def get_corporate_buttons():
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+
+        cur.execute("""
+            SELECT
+                cb.ID,
+                cb.ButtonID,
+                cb.PublicToken,
+                cb.Description,
+                cb.Active,
+                cb.CreatedDate,
+                c.ClubName
+            FROM CorporateButtons cb
+            LEFT JOIN CustomerClub c
+            ON cb.PublicToken = c.PublicToken
+            ORDER BY Description
+        """)
+
+        return cur.fetchall()
+
+    finally:
+        conn.close()
+
+
+
+@app.post("/corporate-buttons")
+def create_corporate_button(data: CorporateButtonCreate):
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+
+        cur.execute("""
+            INSERT INTO CorporateButtons
+            (
+                ButtonID,
+                PublicToken,
+                Description
+            )
+            VALUES
+            (
+                %s,
+                %s,
+                %s
+            )
+        """,
+        (
+            data.button_id,
+            data.public_token,
+            data.description
+        ))
+
+        conn.commit()
+
+        return {
+            "success": True,
+            "id": cur.lastrowid
+        }
+
+    except Exception as e:
+
+        conn.rollback()
+
+        return {
+            "error": str(e)
+        }
+
+    finally:
+
+        conn.close()
+
+
+
+@app.delete("/corporate-buttons/{button_id}")
+def delete_corporate_button(button_id:int):
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+
+        cur.execute("""
+            DELETE
+            FROM CorporateButtons
+            WHERE ID=%s
+        """,(button_id,))
+
+        conn.commit()
+
+        return {
+            "success":True
+        }
+
+    except Exception as e:
+
+        conn.rollback()
+
+        return {
+            "error":str(e)
+        }
+
+    finally:
+
+        conn.close()
+
+
+
+
+@app.post("/corporate-buttons/check")
+def check_corporate_button(data: CorporateButtonCheck):
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+
+        # Findes den på en spiller?
+        cur.execute("""
+            SELECT Navn
+            FROM Users
+            WHERE ButtonID=%s
+            LIMIT 1
+        """,(data.button_id,))
+
+        user = cur.fetchone()
+
+        if user:
+
+            return {
+                "status":"player",
+                "name":user["Navn"]
+            }
+
+        # Findes den som corporate?
+
+        cur.execute("""
+            SELECT ID
+            FROM CorporateButtons
+            WHERE ButtonID=%s
+            LIMIT 1
+        """,(data.button_id,))
+
+        corp = cur.fetchone()
+
+        if corp:
+
+            return {
+                "status":"corporate"
+            }
+
+        return {
+            "status":"free"
+        }
+
+    finally:
+
+        conn.close()
+
+
+
+
+
+@app.post("/webhook_test/{action}")
+async def webhook_test(action: str, request: Request):
+    global active_test
+
+    print(f"\n=== FLIC TEST ({action}) ===")
+
+    button_id = request.headers.get("button-serial-number")
+    button_name = request.headers.get("button-name")
+
+    print("\nHeaders:")
+    for key, value in request.headers.items():
+        print(f"{key}: {value}")
+
+    body = await request.body()
+
+    print("\nBody:")
+    print(body.decode())
+
+    # Ingen aktiv test
+    if not active_test:
+        return {
+            "success": True,
+            "action": action,
+        }
+
+    # Timeout efter 2 minutter
+    if time.time() - active_test["started"] > 120:
+        active_test = None
+        return {
+            "success": True,
+            "action": action,
+        }
+
+    # Opdater testen
+    active_test["button"] = button_id
+    active_test["button_name"] = button_name
+
+    if action == "push":
+        active_test["push"] = True
+    elif action == "double_push":
+        active_test["double_push"] = True
+    elif action == "hold":
+        active_test["hold"] = True
+
+    print("UPDATED:", active_test, flush=True)
+
+    # Er testen færdig?
+    if (
+        active_test["push"]
+        and active_test["double_push"]
+        and active_test["hold"]
+    ):
+        print("TEST COMPLETED", flush=True)
+        active_test["completed"] = True
+
+    print("============================\n")
+
+    return {
+        "success": True,
+        "action": action,
+    }
+
+
+
+@app.post("/api/flic/test/start")
+def start_flic_test():
+    import uuid
+    
+    global active_test
+
+    # Er der en aktiv test?
+    if (
+        active_test
+        and time.time() - active_test["started"] < 120
+    ):
+        return {
+            "success": False,
+            "message": "En anden bruger tester allerede en Flic Button."
+        }
+    
+    session_id = str(uuid.uuid4())
+
+    active_test = {
+        "session_id": session_id,
+        "started": time.time(),
+        "button": None,
+        "button_name": None,
+        "push": False,
+        "double_push": False,
+        "hold": False,
+    }
+    print("START", session_id, flush=True)
+    print(active_test, flush=True)
+    return {
+        "success": True,
+        "session_id": session_id
+    }
+
+
+@app.get("/api/flic/test/{session_id}")
+def get_flic_test(session_id: str):
+    global active_test
+    print("GET", session_id, flush=True)
+    print(active_test, flush=True)
+    
+
+    if not active_test:
+        return {}
+
+    if active_test["session_id"] != session_id:
+        return {}
+
+    # timeout
+    if time.time() - active_test["started"] > 120:
+        active_test = None
+        return {}
+
+    return active_test
+    
+
+from uuid import uuid4
+from datetime import datetime, timedelta
+from fastapi import HTTPException
+
+
+@app.get("/match-button-points/{match_id}")
+def get_match_button_points(match_id: int):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        cur.execute("""
+            WITH source1 AS (
+                SELECT
+                    ButtonID_Home AS ButtonID,
+                    COUNT(*) AS AntalPoint
+                FROM MatchDetailPoint
+                WHERE MatchHeaderID = %s
+                  AND Deleted = 0
+                  AND ButtonID_Home IS NOT NULL
+                GROUP BY ButtonID_Home
+
+                UNION ALL
+
+                SELECT
+                    ButtonID_away AS ButtonID,
+                    COUNT(*) AS AntalPoint
+                FROM MatchDetailPoint
+                WHERE MatchHeaderID = %s
+                  AND Deleted = 0
+                  AND ButtonID_away IS NOT NULL
+                GROUP BY ButtonID_away
+            )
+            SELECT
+                mp.PlayerNumber,
+                mp.PlayerID,
+                u.navn AS Navn,
+                mp.ButtonID,
+                COALESCE(s.AntalPoint, 0) AS AntalPoint
+            FROM MatchPlayers mp
+            LEFT JOIN Users u
+                ON u.ID = mp.PlayerID
+            LEFT JOIN source1 s
+                ON s.ButtonID = mp.ButtonID
+            WHERE mp.MatchID = %s
+            ORDER BY mp.PlayerNumber
+        """, (match_id, match_id, match_id))
+
+        return cur.fetchall()
+
+    finally:
+        cur.close()
+        conn.close()
