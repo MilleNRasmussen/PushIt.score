@@ -937,38 +937,87 @@ def get_current_session(authorization: str | None = Header(default=None)):
                 SELECT
                     ua.UserID,
                     ua.ID AS UserAccountID,
-                    ue.Email
+                    ua.GlobalRole,
+                    ue.Email,
+                    cc.ID AS CustomerClubID,
+                    cc.ClubID,
+                    cc.ClubName,
+                    ucr.Role AS ClubRole
                 FROM UserSessions us
                 JOIN UserAccounts ua ON ua.ID = us.UserAccountID
                 LEFT JOIN UserEmails ue
                     ON ue.UserAccountID = ua.ID
                    AND ue.IsPrimary = TRUE
                    AND ue.IsVerified = TRUE
+                LEFT JOIN UserClubRoles ucr
+                    ON ucr.UserID = ua.UserID
+                   AND ucr.IsActive = TRUE
+                LEFT JOIN CustomerClub cc
+                    ON cc.ID = ucr.CustomerClubID
+                   AND cc.IsActive = TRUE
                 WHERE us.TokenHash = %s
                   AND us.RevokedAt IS NULL
                   AND us.ExpiresAt > UTC_TIMESTAMP()
                   AND ua.IsActive = TRUE
-                LIMIT 1
                 """,
                 (token_hash,),
             )
-            session = cur.fetchone()
+            rows = cur.fetchall()
 
-        if not session:
-            raise HTTPException(status_code=401, detail="Session is invalid or expired")
+        if not rows:
+            raise HTTPException(
+                status_code=401,
+                detail="Session is invalid or expired"
+            )
+
+        session = rows[0]
+
+        clubs = []
+
+        for row in rows:
+            if row["CustomerClubID"] is not None:
+                clubs.append({
+                    "customer_club_id": row["CustomerClubID"],
+                    "club_id": row["ClubID"],
+                    "club_name": row["ClubName"],
+                    "role": row["ClubRole"]
+                })
 
         return {
             "status": "ok",
             "user_id": session["UserID"],
             "email": session["Email"],
+            "global_role": session["GlobalRole"],
+            "clubs": clubs
         }
+
     except HTTPException:
         raise
     except Exception:
-        raise HTTPException(status_code=503, detail="Could not validate session")
+        logger.exception("Could not validate session")
+        raise HTTPException(
+            status_code=503,
+            detail="Could not validate session"
+        )
     finally:
         if conn:
             conn.close()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 @auth_router.post("/logout")
