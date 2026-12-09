@@ -4,7 +4,7 @@ import resend
 import json
 import asyncio
 import time
-from fastapi import FastAPI, Request, UploadFile, File, Form, Header
+from fastapi import FastAPI, Request, UploadFile, File, Form, Header, HTTPException
 from typing import List, Optional
 from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
@@ -138,7 +138,7 @@ class UserUpdate(BaseModel):
 
 # ---------- FOLLOW USER ----------
 
-@app.post("/users/{follower_id}/follow/{followed_id}")
+@app.post("/{follower_id}/follow/{followed_id}")
 def follow_user(follower_id: int, followed_id: int):
 
     if follower_id == followed_id:
@@ -360,6 +360,43 @@ def player_active_match(player_id: int):
 
 
 
+
+
+@app.get("/profile/me")
+def get_my_profile(authorization: str | None = Header(default=None)):
+
+    # Find den bruger, der er logget ind
+    user = get_current_user(authorization)
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        cur.execute("""
+            SELECT
+                ID AS user_id,
+                Navn AS name,
+                CONCAT('/avatars/', ID, '.png') AS avatar,
+                IF(ButtonID IS NULL, 0, 1) AS has_flic
+            FROM Users
+            WHERE ID = %s
+            LIMIT 1
+        """, (user["user_id"],))
+
+        profile = cur.fetchone()
+
+        if not profile:
+            raise HTTPException(
+                status_code=404,
+                detail="User profile not found"
+            )
+
+        profile["email"] = user["email"]
+
+        return profile
+
+    finally:
+        conn.close()
 
 
 
