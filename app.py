@@ -400,6 +400,58 @@ def get_my_profile(authorization: str | None = Header(default=None)):
 
 
 
+class ProfileUpdate(BaseModel):
+    name: str
+
+
+@app.put("/profile/me")
+def update_my_profile(
+    data: ProfileUpdate,
+    authorization: str | None = Header(default=None)
+):
+    user = get_current_user(authorization)
+
+    name = data.name.strip()
+
+    if not name:
+        raise HTTPException(
+            status_code=400,
+            detail="Navn må ikke være tomt"
+        )
+
+    if len(name) > 100:
+        raise HTTPException(
+            status_code=400,
+            detail="Navnet må maksimalt være 100 tegn"
+        )
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        cur.execute("""
+            UPDATE Users
+            SET Navn = %s
+            WHERE ID = %s
+        """, (name, user["user_id"]))
+
+        conn.commit()
+
+        return {
+            "status": "ok",
+            "name": name
+        }
+
+    except Exception:
+        conn.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Kunne ikke opdatere profil"
+        )
+
+    finally:
+        conn.close()
+
 
 
 # ---------- CREATE USER + AVATAR ----------
