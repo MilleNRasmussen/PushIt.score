@@ -1250,3 +1250,205 @@ def request_email_change(
     finally:
         if conn:
             conn.close()
+
+
+
+
+
+
+@auth_router.post("/email/change/verify")
+def verify_email_change(
+    data: VerifyEmailChangeRequest,
+    authorization: str | None = Header(default=None)
+):
+    validate_otp_format(data.otp)
+
+    user = get_current_user(authorization)
+    email = normalize_email(data.email)
+    conn = None
+
+    try:
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+            # Lock the account first
+            cur.execute(
+                """
+                SELECT ID
+                FROM UserAccounts
+                WHERE ID = %s AND IsActive = TRUE
+                FOR UPDATE
+                """,
+                (user["user_account_id"],)
+            )
+            if not cur.fetchone():
+                raise HTTPException(
+                    status_code=403,
+                    detail="Account is not active"
+                )
+
+            # Find and lock the new email
+            cur.execute(
+                """
+                SELECT ID
+                FROM UserEmails
+                WHERE UserAccountID = %s
+                  AND LOWER(Email) = %s
+                  AND EmailType = 'PERSONAL'
+                  AND IsVerified = FALSE
+                FOR UPDATE
+                """,
+                (user["user_account_id"], email)
+            )
+            email_row = cur.fetchone()
+
+            if not email_row:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Pending email change not found"
+                )
+
+            # Find the latest unused change-email OTP
+            cur.execute(
+                """
+                SELECT ID, OTPHash, Attempts,
+                       (ExpiresAt > UTC_TIMESTAMP()) AS IsValidTime
+                FROM LoginOTP
+                WHERE UserAccountID = %s
+                  AND UserEmailID = %s
+                  AND Purpose = 'CHANGE_EMAIL'
+                  AND UsedAt IS NULL
+                ORDER BY CreatedAt DESC
+                LIMIT 1
+                FOR UPDATE
+                """,
+                (user["user_account_id"], email_row["ID"])
+            )
+            otp_row = cur.fetchone()
+
+            if (
+                not otp_row
+                or not otp_row["IsValidTime"]
+                or otp_row["Attempts"] >= MAX_OTP_ATTEMPTS
+            ):
+                if otp_row:
+                    cur.execute(
+                        """
+                        UPDATE LoginOTP
+                        SET UsedAt = UTC_TIMESTAMP()
+                        WHERE ID = %s
+                        """,
+                        (otp_row["ID"],)
+                    )
+
+                conn.commit()
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid or expired code"
+                )
+
+            # Count this verification attempt
+            cur.execute(
+                """
+                UPDATE LoginOTP
+                SET Attempts = Attempts + 1
+                WHERE ID = %s
+                """,
+                (otp_row["ID"],)
+            )
+
+            if not verify_secret(data.otp, otp_row["OTPHash"]):
+                cur.execute(
+                    """
+                    UPDATE LoginOTP
+                    SET UsedAt = CASE
+                        WHEN Attempts + 1 >= %s
+                        THEN UTC_TIMESTAMP()
+                        ELSE UsedAt
+                    END
+                    WHERE ID = %s
+                    """,
+                    (MAX_OTP_ATTEMPTS, otp_row["ID"])
+                )
+
+                conn.commit()
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid or expired code"
+                )
+
+            # Verify the new email
+            cur.execute(
+                """
+                UPDATE UserEmails
+                SET IsVerified = TRUE,
+                    VerifiedAt = UTC_TIMESTAMP()
+                WHERE ID = %s
+                  AND UserAccountID = %s
+                  AND IsVerified = FALSE
+                """,
+                (email_row["ID"], user["user_account_id"])
+            )
+
+            if cur.rowcount != 1:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Email could not be verified"
+                )
+
+            # Remove login status from previous personal email addresses
+            cur.execute(
+                """
+                UPDATE UserEmails
+                SET IsPrimary = FALSE,
+                    IsVerified = FALSE,
+                    VerifiedAt = NULL
+                WHERE UserAccountID = %s
+                  AND EmailType = 'PERSONAL'
+                  AND ID != %s
+                """,
+                (user["user_account_id"], email_row["ID"])
+            )
+
+            # Make the new email the primary login email
+            cur.execute(
+                """
+                UPDATE UserEmails
+                SET IsPrimary = TRUE
+                WHERE ID = %s
+                """,
+                (email_row["ID"],)
+            )
+
+            # Consume the OTP
+            cur.execute(
+                """
+                UPDATE LoginOTP
+                SET UsedAt = UTC_TIMESTAMP()
+                WHERE ID = %s
+                """,
+                (otp_row["ID"],)
+            )
+
+        conn.commit()
+
+        return {
+            "status": "ok",
+            "message": "Email address successfully changed"
+        }
+
+    except HTTPException:
+        if conn:
+            conn.rollback()
+        raise
+    except Exception:
+        if conn:
+            conn.rollback()
+        logger.exception("Could not verify email change")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not verify email change"
+        )
+    finally:
+        if conn:
+            conn.close()
