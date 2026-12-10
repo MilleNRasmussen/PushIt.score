@@ -130,8 +130,10 @@ class MatchPlayersCheck(BaseModel):
 
 
 
+
 class UserUpdate(BaseModel):
     name: str | None = None
+    email: str | None = None
     has_flic: int | None = None
     button_id: str | None = None
 
