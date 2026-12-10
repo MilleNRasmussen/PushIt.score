@@ -3660,28 +3660,13 @@ def read_users(
 ):
     user = get_current_user(authorization)
 
-    # Superadmin må se alle spillere
     is_super_admin = user["global_role"] == "SUPER_ADMIN"
-
-    # Find de klubber, som brugeren er CLUB_ADMIN for
-    allowed_club_ids = [
-        club["club_id"]
-        for club in user["clubs"]
-        if club["role"] == "CLUB_ADMIN"
-    ]
-
-    if not is_super_admin and not allowed_club_ids:
-        raise HTTPException(
-            status_code=403,
-            detail="You do not have access to player administration"
-        )
 
     conn = get_conn()
     cur = conn.cursor()
 
     try:
         if is_super_admin:
-
             if group_id is None:
                 cur.execute("""
                     SELECT
@@ -3692,7 +3677,6 @@ def read_users(
                     FROM Users
                     ORDER BY Navn
                 """)
-
             elif group_id == -1:
                 cur.execute("""
                     SELECT
@@ -3706,7 +3690,6 @@ def read_users(
                     WHERE pgm.PlayerID IS NULL
                     ORDER BY u.Navn
                 """)
-
             else:
                 cur.execute("""
                     SELECT DISTINCT
@@ -3720,16 +3703,12 @@ def read_users(
                     WHERE pgm.GroupID = %s
                     ORDER BY u.Navn
                 """, (group_id,))
-
         else:
-            placeholders = ",".join(["%s"] * len(allowed_club_ids))
-
             if group_id == -1:
-                # Spillere uden klubtilknytning er ikke synlige
-                cur.execute("SELECT 1 WHERE 1 = 0")
+                return []
 
-            elif group_id is None:
-                cur.execute(f"""
+            if group_id is None:
+                cur.execute("""
                     SELECT DISTINCT
                         u.ID as id,
                         u.Navn as name,
@@ -3738,14 +3717,15 @@ def read_users(
                     FROM Users u
                     JOIN PlayerGroupMembers pgm
                         ON pgm.PlayerID = u.ID
-                    JOIN PlayerGroups pg
-                        ON pg.ID = pgm.GroupID
-                    WHERE pg.ClubID IN ({placeholders})
+                    WHERE pgm.GroupID IN (
+                        SELECT GroupID
+                        FROM PlayerGroupMembers
+                        WHERE PlayerID = %s
+                    )
                     ORDER BY u.Navn
-                """, tuple(allowed_club_ids))
-
+                """, (user["user_id"],))
             else:
-                cur.execute(f"""
+                cur.execute("""
                     SELECT DISTINCT
                         u.ID as id,
                         u.Navn as name,
@@ -3754,12 +3734,15 @@ def read_users(
                     FROM Users u
                     JOIN PlayerGroupMembers pgm
                         ON pgm.PlayerID = u.ID
-                    JOIN PlayerGroups pg
-                        ON pg.ID = pgm.GroupID
                     WHERE pgm.GroupID = %s
-                      AND pg.ClubID IN ({placeholders})
+                      AND EXISTS (
+                          SELECT 1
+                          FROM PlayerGroupMembers own
+                          WHERE own.GroupID = pgm.GroupID
+                            AND own.PlayerID = %s
+                      )
                     ORDER BY u.Navn
-                """, (group_id, *allowed_club_ids))
+                """, (group_id, user["user_id"]))
 
         return cur.fetchall()
 
