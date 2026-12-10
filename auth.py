@@ -1160,6 +1160,7 @@ def request_email_change(
         conn = get_auth_conn()
 
         with conn.cursor() as cur:
+
             # Lock the account
             cur.execute(
                 """
@@ -1173,9 +1174,12 @@ def request_email_change(
             account = cur.fetchone()
 
             if not account:
-                raise HTTPException(status_code=403, detail="Account is not active")
+                raise HTTPException(
+                    status_code=403,
+                    detail="Account is not active"
+                )
 
-            # Check whether the email already belongs to another account
+            # Check whether the email already belongs to an account
             cur.execute(
                 """
                 SELECT ID, UserAccountID, IsVerified
@@ -1213,6 +1217,26 @@ def request_email_change(
 
             if existing:
                 email_id = existing["ID"]
+
+                # Ensure the email is registered as PERSONAL
+                cur.execute(
+                    """
+                    UPDATE UserEmails
+                    SET EmailType = 'PERSONAL',
+                        IsPrimary = FALSE
+                    WHERE ID = %s
+                      AND UserAccountID = %s
+                      AND IsVerified = FALSE
+                    """,
+                    (email_id, user["user_account_id"])
+                )
+
+                if cur.rowcount != 1:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Email could not be updated"
+                    )
+
             else:
                 cur.execute(
                     """
@@ -1226,6 +1250,7 @@ def request_email_change(
 
         conn.commit()
 
+        # Send verification code
         create_and_send_otp(
             user["user_account_id"],
             email_id,
@@ -1242,11 +1267,18 @@ def request_email_change(
         if conn:
             conn.rollback()
         raise
+
     except Exception:
         if conn:
             conn.rollback()
+
         logger.exception("Could not start email change")
-        raise HTTPException(status_code=500, detail="Could not start email change")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Could not start email change"
+        )
+
     finally:
         if conn:
             conn.close()
