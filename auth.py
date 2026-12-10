@@ -46,6 +46,19 @@ class VerifyLoginRequest(BaseModel):
     otp: str
 
 
+
+class ChangeEmailRequest(BaseModel):
+    email: str
+
+
+class VerifyEmailChangeRequest(BaseModel):
+    email: str
+    otp: str
+
+
+
+
+
 # ---------------------------------------------------------------------------
 # Database / security helpers
 # ---------------------------------------------------------------------------
