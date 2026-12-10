@@ -398,10 +398,20 @@ def create_and_send_otp(
         subject = "Bekræft din PushIT-konto"
         heading = "Bekræft din PushIT-konto"
         intro = "Indtast denne kode for at bekræfte din e-mailadresse:"
+    elif purpose == "CHANGE_EMAIL":
+        subject = "Bekræft din nye e-mailadresse"
+        heading = "Bekræft din nye e-mailadresse"
+        intro = "Indtast denne kode for at bekræfte ændringen af din e-mailadresse:"
     else:
         subject = "Din login-kode til PushIT"
         heading = "Log ind på PushIT"
         intro = "Indtast denne kode for at logge ind:"
+
+
+
+
+
+    
 
     try:
         result = resend.Emails.send(
@@ -1125,6 +1135,118 @@ def logout(authorization: str | None = Header(default=None)):
         if conn:
             conn.rollback()
         raise HTTPException(status_code=503, detail="Could not log out")
+    finally:
+        if conn:
+            conn.close()
+
+
+
+
+@auth_router.post("/email/change/request")
+def request_email_change(
+    data: ChangeEmailRequest,
+    authorization: str | None = Header(default=None)
+):
+    user = get_current_user(authorization)
+    email = normalize_email(data.email)
+
+    if not email or "@" not in email:
+        raise HTTPException(status_code=400, detail="Invalid email address")
+
+    conn = None
+    email_id = None
+
+    try:
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+            # Lock the account
+            cur.execute(
+                """
+                SELECT ID
+                FROM UserAccounts
+                WHERE ID = %s AND IsActive = TRUE
+                FOR UPDATE
+                """,
+                (user["user_account_id"],)
+            )
+            account = cur.fetchone()
+
+            if not account:
+                raise HTTPException(status_code=403, detail="Account is not active")
+
+            # Check whether the email already belongs to another account
+            cur.execute(
+                """
+                SELECT ID, UserAccountID, IsVerified
+                FROM UserEmails
+                WHERE LOWER(Email) = %s
+                FOR UPDATE
+                """,
+                (email,)
+            )
+            existing = cur.fetchone()
+
+            if existing and existing["UserAccountID"] != user["user_account_id"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Email already belongs to another account"
+                )
+
+            if existing and existing["IsVerified"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Email is already verified"
+                )
+
+            # Remove previous unverified personal email, if different
+            cur.execute(
+                """
+                DELETE FROM UserEmails
+                WHERE UserAccountID = %s
+                  AND EmailType = 'PERSONAL'
+                  AND IsVerified = FALSE
+                  AND LOWER(Email) != %s
+                """,
+                (user["user_account_id"], email)
+            )
+
+            if existing:
+                email_id = existing["ID"]
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO UserEmails
+                        (UserAccountID, Email, EmailType, IsVerified, IsPrimary)
+                    VALUES (%s, %s, 'PERSONAL', FALSE, FALSE)
+                    """,
+                    (user["user_account_id"], email)
+                )
+                email_id = cur.lastrowid
+
+        conn.commit()
+
+        create_and_send_otp(
+            user["user_account_id"],
+            email_id,
+            "CHANGE_EMAIL",
+            email
+        )
+
+        return {
+            "status": "ok",
+            "message": "Verification code sent"
+        }
+
+    except HTTPException:
+        if conn:
+            conn.rollback()
+        raise
+    except Exception:
+        if conn:
+            conn.rollback()
+        logger.exception("Could not start email change")
+        raise HTTPException(status_code=500, detail="Could not start email change")
     finally:
         if conn:
             conn.close()
