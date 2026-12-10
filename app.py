@@ -3734,12 +3734,22 @@ def read_users(
             if group_id is None:
                 cur.execute("""
                     SELECT
-                        ID as id,
-                        Navn as name,
-                        CONCAT('/avatars/', ID, '.png') as avatar,
-                        IF(ButtonID IS NULL, 0, 1) as has_flic
-                    FROM Users
-                    ORDER BY Navn
+                        u.ID as id,
+                        u.Navn as name,
+                        CONCAT('/avatars/', u.ID, '.png') as avatar,
+                        IF(u.ButtonID IS NULL, 0, 1) as has_flic,
+                        (
+                            SELECT ue.Email
+                            FROM UserAccounts ua
+                            JOIN UserEmails ue
+                                ON ue.UserAccountID = ua.ID
+                            WHERE ua.UserID = u.ID
+                              AND ue.EmailType = 'PERSONAL'
+                            ORDER BY ue.IsPrimary DESC, ue.ID DESC
+                            LIMIT 1
+                        ) as email
+                    FROM Users u
+                    ORDER BY u.Navn
                 """)
             elif group_id == -1:
                 cur.execute("""
@@ -3747,7 +3757,17 @@ def read_users(
                         u.ID as id,
                         u.Navn as name,
                         CONCAT('/avatars/', u.ID, '.png') as avatar,
-                        IF(u.ButtonID IS NULL, 0, 1) as has_flic
+                        IF(u.ButtonID IS NULL, 0, 1) as has_flic,
+                        (
+                            SELECT ue.Email
+                            FROM UserAccounts ua
+                            JOIN UserEmails ue
+                                ON ue.UserAccountID = ua.ID
+                            WHERE ua.UserID = u.ID
+                              AND ue.EmailType = 'PERSONAL'
+                            ORDER BY ue.IsPrimary DESC, ue.ID DESC
+                            LIMIT 1
+                        ) as email
                     FROM Users u
                     LEFT JOIN PlayerGroupMembers pgm
                         ON pgm.PlayerID = u.ID
@@ -3760,7 +3780,17 @@ def read_users(
                         u.ID as id,
                         u.Navn as name,
                         CONCAT('/avatars/', u.ID, '.png') as avatar,
-                        IF(u.ButtonID IS NULL, 0, 1) as has_flic
+                        IF(u.ButtonID IS NULL, 0, 1) as has_flic,
+                        (
+                            SELECT ue.Email
+                            FROM UserAccounts ua
+                            JOIN UserEmails ue
+                                ON ue.UserAccountID = ua.ID
+                            WHERE ua.UserID = u.ID
+                              AND ue.EmailType = 'PERSONAL'
+                            ORDER BY ue.IsPrimary DESC, ue.ID DESC
+                            LIMIT 1
+                        ) as email
                     FROM Users u
                     JOIN PlayerGroupMembers pgm
                         ON pgm.PlayerID = u.ID
@@ -3777,7 +3807,17 @@ def read_users(
                         u.ID as id,
                         u.Navn as name,
                         CONCAT('/avatars/', u.ID, '.png') as avatar,
-                        IF(u.ButtonID IS NULL, 0, 1) as has_flic
+                        IF(u.ButtonID IS NULL, 0, 1) as has_flic,
+                        (
+                            SELECT ue.Email
+                            FROM UserAccounts ua
+                            JOIN UserEmails ue
+                                ON ue.UserAccountID = ua.ID
+                            WHERE ua.UserID = u.ID
+                              AND ue.EmailType = 'PERSONAL'
+                            ORDER BY ue.IsPrimary DESC, ue.ID DESC
+                            LIMIT 1
+                        ) as email
                     FROM Users u
                     JOIN PlayerGroupMembers pgm
                         ON pgm.PlayerID = u.ID
@@ -3794,7 +3834,17 @@ def read_users(
                         u.ID as id,
                         u.Navn as name,
                         CONCAT('/avatars/', u.ID, '.png') as avatar,
-                        IF(u.ButtonID IS NULL, 0, 1) as has_flic
+                        IF(u.ButtonID IS NULL, 0, 1) as has_flic,
+                        (
+                            SELECT ue.Email
+                            FROM UserAccounts ua
+                            JOIN UserEmails ue
+                                ON ue.UserAccountID = ua.ID
+                            WHERE ua.UserID = u.ID
+                              AND ue.EmailType = 'PERSONAL'
+                            ORDER BY ue.IsPrimary DESC, ue.ID DESC
+                            LIMIT 1
+                        ) as email
                     FROM Users u
                     JOIN PlayerGroupMembers pgm
                         ON pgm.PlayerID = u.ID
@@ -3812,8 +3862,6 @@ def read_users(
 
     finally:
         conn.close()
-
-
 
 
 
