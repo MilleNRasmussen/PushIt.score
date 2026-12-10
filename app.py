@@ -3407,29 +3407,91 @@ def get_match_timeline(match_id: int):
 
 # ---------- User groups ----------
 
+
 @app.get("/player-groups")
-def get_player_groups(club_id: int | None = None):
+def get_player_groups(
+    club_id: int | None = None,
+    authorization: str | None = Header(default=None)
+):
+    user = get_current_user(authorization)
+
+    is_super_admin = user["global_role"] == "SUPER_ADMIN"
+
+    admin_club_ids = [
+        club["club_id"]
+        for club in user["clubs"]
+        if club["role"] == "CLUB_ADMIN"
+    ]
+
     conn = get_conn()
     cur = conn.cursor()
 
-    if club_id is not None:
-        cur.execute("""
-            SELECT ID, Name, ClubID
-            FROM PlayerGroups
-            WHERE ClubID = %s
-            OR ClubID IS NULL
-            ORDER BY Name
-        """, (club_id,))
-    else:
-        cur.execute("""
-            SELECT ID, Name, ClubID
-            FROM PlayerGroups
-            ORDER BY Name
-        """)
+    try:
+        if is_super_admin:
+            if club_id is not None:
+                cur.execute("""
+                    SELECT ID, Name, ClubID
+                    FROM PlayerGroups
+                    WHERE ClubID = %s
+                       OR ClubID IS NULL
+                    ORDER BY Name
+                """, (club_id,))
+            else:
+                cur.execute("""
+                    SELECT ID, Name, ClubID
+                    FROM PlayerGroups
+                    ORDER BY Name
+                """)
 
-    rows = cur.fetchall()
-    conn.close()
-    return rows
+        elif admin_club_ids:
+            if club_id is not None:
+                if club_id not in admin_club_ids:
+                    return []
+
+                cur.execute("""
+                    SELECT ID, Name, ClubID
+                    FROM PlayerGroups
+                    WHERE ClubID = %s
+                       OR ClubID IS NULL
+                    ORDER BY Name
+                """, (club_id,))
+            else:
+                placeholders = ",".join(["%s"] * len(admin_club_ids))
+
+                cur.execute(f"""
+                    SELECT ID, Name, ClubID
+                    FROM PlayerGroups
+                    WHERE ClubID IN ({placeholders})
+                       OR ClubID IS NULL
+                    ORDER BY Name
+                """, tuple(admin_club_ids))
+
+        else:
+            if club_id is not None:
+                cur.execute("""
+                    SELECT DISTINCT pg.ID, pg.Name, pg.ClubID
+                    FROM PlayerGroups pg
+                    JOIN PlayerGroupMembers pgm
+                        ON pgm.GroupID = pg.ID
+                    WHERE pgm.PlayerID = %s
+                      AND (pg.ClubID = %s OR pg.ClubID IS NULL)
+                    ORDER BY pg.Name
+                """, (user["user_id"], club_id))
+            else:
+                cur.execute("""
+                    SELECT DISTINCT pg.ID, pg.Name, pg.ClubID
+                    FROM PlayerGroups pg
+                    JOIN PlayerGroupMembers pgm
+                        ON pgm.GroupID = pg.ID
+                    WHERE pgm.PlayerID = %s
+                    ORDER BY pg.Name
+                """, (user["user_id"],))
+
+        return cur.fetchall()
+
+    finally:
+        conn.close()
+
 
 class PlayerGroupCreate(BaseModel):
     name: str
