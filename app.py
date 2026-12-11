@@ -12,7 +12,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi.responses import StreamingResponse
 from fastapi.responses import JSONResponse
 from fastapi import WebSocket 
-from auth import auth_router, get_current_user
+from auth import auth_router, get_current_user, require_super_admin
 
 
 
@@ -3405,7 +3405,29 @@ def get_match_timeline(match_id: int):
     }
 
 
+@app.get("/admin/clubs")
+def get_admin_clubs(
+    authorization: str | None = Header(default=None)
+):
+    require_super_admin(authorization)
 
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        cur.execute("""
+            SELECT DISTINCT
+                ClubID AS club_id,
+                ClubName AS club_name
+            FROM CustomerClub
+            WHERE IsActive = TRUE
+            ORDER BY ClubName
+        """)
+
+        return cur.fetchall()
+
+    finally:
+        conn.close()
 
 # ---------- User groups ----------
 
