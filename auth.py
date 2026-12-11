@@ -1210,6 +1210,7 @@ def logout(authorization: str | None = Header(default=None)):
 
 
 
+
 @auth_router.post("/admin/users/{target_user_id}/email/change/request")
 def admin_request_email_change(
     target_user_id: int,
@@ -1281,11 +1282,6 @@ def admin_request_email_change(
                     """,
                     (email_id, target_account_id),
                 )
-                if cur.rowcount != 1:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Email could not be updated",
-                    )
             else:
                 cur.execute(
                     """
@@ -1315,6 +1311,7 @@ def admin_request_email_change(
         if conn:
             conn.rollback()
         raise
+
     except Exception:
         if conn:
             conn.rollback()
@@ -1323,6 +1320,7 @@ def admin_request_email_change(
             status_code=500,
             detail="Could not start email change",
         )
+
     finally:
         if conn:
             conn.close()
