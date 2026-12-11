@@ -275,6 +275,70 @@ def require_club_admin(
 
 
 
+def authorize_target_email_change(cur, actor: dict, target_user_id: int):
+    """Return the active target account after checking email-change rights."""
+    cur.execute(
+        """
+        SELECT ua.ID AS UserAccountID
+        FROM Users u
+        JOIN UserAccounts ua ON ua.UserID = u.ID
+        WHERE u.ID = %s
+          AND ua.IsActive = TRUE
+        LIMIT 1
+        """,
+        (target_user_id,),
+    )
+    target = cur.fetchone()
+
+    if not target:
+        raise HTTPException(
+            status_code=404,
+            detail="Player or active account not found",
+        )
+
+    # A user may always manage their own email through this endpoint too.
+    if target_user_id == actor["user_id"]:
+        return target
+
+    if actor["global_role"] == "SUPER_ADMIN":
+        return target
+
+    admin_club_ids = {
+        club["club_id"]
+        for club in actor["clubs"]
+        if club["role"] == "CLUB_ADMIN" and club["club_id"] is not None
+    }
+
+    if not admin_club_ids:
+        raise HTTPException(
+            status_code=403,
+            detail="You do not have permission to change this player's email",
+        )
+
+    cur.execute(
+        """
+        SELECT DISTINCT pg.ClubID
+        FROM PlayerGroupMembers pgm
+        JOIN PlayerGroups pg ON pg.ID = pgm.GroupID
+        WHERE pgm.PlayerID = %s
+          AND pg.ClubID IS NOT NULL
+        """,
+        (target_user_id,),
+    )
+    target_club_ids = {
+        row["ClubID"] for row in cur.fetchall() if row["ClubID"] is not None
+    }
+
+    if not admin_club_ids.intersection(target_club_ids):
+        raise HTTPException(
+            status_code=403,
+            detail="You can only change email addresses for players in your own club",
+        )
+
+    return target
+
+
+
 
 
 
@@ -1142,6 +1206,124 @@ def logout(authorization: str | None = Header(default=None)):
 
 
 
+@auth_router.post("/admin/users/{target_user_id}/email/change/request")
+def admin_request_email_change(
+    target_user_id: int,
+    data: ChangeEmailRequest,
+    authorization: str | None = Header(default=None),
+):
+    """Request OTP verification for a player's new email address."""
+    actor = get_current_user(authorization)
+    email = normalize_email(data.email)
+
+    if not email or "@" not in email:
+        raise HTTPException(status_code=400, detail="Invalid email address")
+
+    conn = None
+    email_id = None
+    target_account_id = None
+
+    try:
+        conn = get_auth_conn()
+        with conn.cursor() as cur:
+            target = authorize_target_email_change(cur, actor, target_user_id)
+            target_account_id = target["UserAccountID"]
+
+            # Prevent an address already verified on another account from being reused.
+            cur.execute(
+                """
+                SELECT ID, UserAccountID, IsVerified
+                FROM UserEmails
+                WHERE LOWER(Email) = %s
+                FOR UPDATE
+                """,
+                (email,),
+            )
+            existing = cur.fetchone()
+
+            if existing and existing["UserAccountID"] != target_account_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Email already belongs to another account",
+                )
+
+            if existing and existing["IsVerified"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Email is already verified",
+                )
+
+            # Keep only the current pending PERSONAL address for this account.
+            cur.execute(
+                """
+                DELETE FROM UserEmails
+                WHERE UserAccountID = %s
+                  AND EmailType = 'PERSONAL'
+                  AND IsVerified = FALSE
+                  AND LOWER(Email) != %s
+                """,
+                (target_account_id, email),
+            )
+
+            if existing:
+                email_id = existing["ID"]
+                cur.execute(
+                    """
+                    UPDATE UserEmails
+                    SET EmailType = 'PERSONAL', IsPrimary = FALSE
+                    WHERE ID = %s
+                      AND UserAccountID = %s
+                      AND IsVerified = FALSE
+                    """,
+                    (email_id, target_account_id),
+                )
+                if cur.rowcount != 1:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Email could not be updated",
+                    )
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO UserEmails
+                        (UserAccountID, Email, EmailType, IsVerified, IsPrimary)
+                    VALUES (%s, %s, 'PERSONAL', FALSE, FALSE)
+                    """,
+                    (target_account_id, email),
+                )
+                email_id = cur.lastrowid
+
+        conn.commit()
+
+        create_and_send_otp(
+            target_account_id,
+            email_id,
+            "CHANGE_EMAIL",
+            email,
+        )
+
+        return {
+            "status": "ok",
+            "message": "Verification code sent",
+        }
+
+    except HTTPException:
+        if conn:
+            conn.rollback()
+        raise
+    except Exception:
+        if conn:
+            conn.rollback()
+        logger.exception("Could not start admin email change")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not start email change",
+        )
+    finally:
+        if conn:
+            conn.close()
+
+
 @auth_router.post("/email/change/request")
 def request_email_change(
     data: ChangeEmailRequest,
@@ -1286,6 +1468,160 @@ def request_email_change(
 
 
 
+
+
+@auth_router.post("/admin/users/{target_user_id}/email/change/verify")
+def admin_verify_email_change(
+    target_user_id: int,
+    data: VerifyEmailChangeRequest,
+    authorization: str | None = Header(default=None),
+):
+    """Verify a player's pending email change after an admin OTP request."""
+    validate_otp_format(data.otp)
+    actor = get_current_user(authorization)
+    email = normalize_email(data.email)
+    conn = None
+
+    try:
+        conn = get_auth_conn()
+        with conn.cursor() as cur:
+            # Recheck permissions here; a request-time permission is not enough.
+            target = authorize_target_email_change(cur, actor, target_user_id)
+            target_account_id = target["UserAccountID"]
+
+            cur.execute(
+                """
+                SELECT ID
+                FROM UserAccounts
+                WHERE ID = %s AND IsActive = TRUE
+                FOR UPDATE
+                """,
+                (target_account_id,),
+            )
+            if not cur.fetchone():
+                raise HTTPException(status_code=403, detail="Account is not active")
+
+            cur.execute(
+                """
+                SELECT ID
+                FROM UserEmails
+                WHERE UserAccountID = %s
+                  AND LOWER(Email) = %s
+                  AND EmailType = 'PERSONAL'
+                  AND IsVerified = FALSE
+                FOR UPDATE
+                """,
+                (target_account_id, email),
+            )
+            email_row = cur.fetchone()
+            if not email_row:
+                raise HTTPException(status_code=400, detail="Pending email change not found")
+
+            cur.execute(
+                """
+                SELECT ID, OTPHash, Attempts,
+                       (ExpiresAt > UTC_TIMESTAMP()) AS IsValidTime
+                FROM LoginOTP
+                WHERE UserAccountID = %s
+                  AND UserEmailID = %s
+                  AND Purpose = 'CHANGE_EMAIL'
+                  AND UsedAt IS NULL
+                ORDER BY CreatedAt DESC
+                LIMIT 1
+                FOR UPDATE
+                """,
+                (target_account_id, email_row["ID"]),
+            )
+            otp_row = cur.fetchone()
+
+            if (
+                not otp_row
+                or not otp_row["IsValidTime"]
+                or otp_row["Attempts"] >= MAX_OTP_ATTEMPTS
+            ):
+                if otp_row:
+                    cur.execute(
+                        "UPDATE LoginOTP SET UsedAt = UTC_TIMESTAMP() WHERE ID = %s",
+                        (otp_row["ID"],),
+                    )
+                conn.commit()
+                raise HTTPException(status_code=400, detail="Invalid or expired code")
+
+            cur.execute(
+                "UPDATE LoginOTP SET Attempts = Attempts + 1 WHERE ID = %s",
+                (otp_row["ID"],),
+            )
+
+            if not verify_secret(data.otp, otp_row["OTPHash"]):
+                cur.execute(
+                    """
+                    UPDATE LoginOTP
+                    SET UsedAt = CASE
+                        WHEN Attempts + 1 >= %s THEN UTC_TIMESTAMP()
+                        ELSE UsedAt
+                    END
+                    WHERE ID = %s
+                    """,
+                    (MAX_OTP_ATTEMPTS, otp_row["ID"]),
+                )
+                conn.commit()
+                raise HTTPException(status_code=400, detail="Invalid or expired code")
+
+            cur.execute(
+                """
+                UPDATE UserEmails
+                SET IsVerified = TRUE,
+                    VerifiedAt = UTC_TIMESTAMP()
+                WHERE ID = %s
+                  AND UserAccountID = %s
+                  AND IsVerified = FALSE
+                """,
+                (email_row["ID"], target_account_id),
+            )
+            if cur.rowcount != 1:
+                raise HTTPException(status_code=400, detail="Email could not be verified")
+
+            # Retire the previous PERSONAL address as a login address.
+            cur.execute(
+                """
+                UPDATE UserEmails
+                SET IsPrimary = FALSE,
+                    IsVerified = FALSE,
+                    VerifiedAt = NULL
+                WHERE UserAccountID = %s
+                  AND EmailType = 'PERSONAL'
+                  AND ID != %s
+                """,
+                (target_account_id, email_row["ID"]),
+            )
+
+            cur.execute(
+                "UPDATE UserEmails SET IsPrimary = TRUE WHERE ID = %s",
+                (email_row["ID"],),
+            )
+            cur.execute(
+                "UPDATE LoginOTP SET UsedAt = UTC_TIMESTAMP() WHERE ID = %s",
+                (otp_row["ID"],),
+            )
+
+        conn.commit()
+        return {
+            "status": "ok",
+            "message": "Email address successfully changed",
+        }
+
+    except HTTPException:
+        if conn:
+            conn.rollback()
+        raise
+    except Exception:
+        if conn:
+            conn.rollback()
+        logger.exception("Could not verify admin email change")
+        raise HTTPException(status_code=500, detail="Could not verify email change")
+    finally:
+        if conn:
+            conn.close()
 
 
 @auth_router.post("/email/change/verify")
