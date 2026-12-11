@@ -3501,8 +3501,21 @@ class PlayerGroupCreate(BaseModel):
 
 
 
+
 @app.post("/player-groups")
-def create_player_group(data: PlayerGroupCreate):
+def create_player_group(
+    data: PlayerGroupCreate,
+    authorization: str | None = Header(default=None)
+):
+    # Kontroller brugerens rolle
+    if data.club_id is None:
+        # Globale grupper må kun oprettes af SUPER_ADMIN
+        require_super_admin(authorization)
+    else:
+        # Klubgrupper må oprettes af SUPER_ADMIN
+        # eller CLUB_ADMIN for den pågældende klub
+        require_club_admin(authorization, data.club_id)
+
     conn = get_conn()
     cur = conn.cursor()
 
