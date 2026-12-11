@@ -1154,16 +1154,15 @@ def verify_login(data: VerifyLoginRequest):
 # Session: validate current token and logout
 # ---------------------------------------------------------------------------
 
+
 @auth_router.get("/session")
 def get_current_session(
     authorization: str | None = Header(default=None)
-
+):
     return {
         "status": "ok",
         **get_current_user(authorization)
     }
-):
-    return get_current_user(authorization)
 
 
 
