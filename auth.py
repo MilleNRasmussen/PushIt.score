@@ -5,7 +5,7 @@ import hmac
 import secrets
 import logging
 from datetime import datetime 
-
+from urllib.parse import quote
 
 import pymysql
 import resend
@@ -472,9 +472,26 @@ def create_and_send_otp(
         intro = "Indtast denne kode for at logge ind:"
 
 
+    verification_link = ""
 
+    if purpose == "CHANGE_EMAIL":
+        frontend_url = os.getenv(
+            "FRONTEND_URL",
+            "https://pushit.games"
+        ).rstrip("/")
 
+        verification_link = (
+            f'{frontend_url}/verify-email-change'
+            f'?email={quote(email_address)}'
+        )
 
+    verification_button = ""
+
+    if verification_link:
+        verification_button = (
+            f'<p><a href="{verification_link}">'
+            'Klik her for at bekræfte din nye e-mailadresse</a></p>'
+        )
     
 
     try:
@@ -484,10 +501,13 @@ def create_and_send_otp(
                 "to": [email_address],
                 "subject": subject,
                 "html": f"""
+                
                     <div style="font-family:Arial,sans-serif;max-width:520px">
                         <h2>{heading}</h2>
                         <p>{intro}</p>
                         <h1 style="letter-spacing:8px">{otp}</h1>
+                        {verification_button}
+                        
                         <p>Koden udløber om 5 minutter.</p>
                         <p>Hvis du ikke har bedt om en kode, kan du ignorere denne mail.</p>
                     </div>
