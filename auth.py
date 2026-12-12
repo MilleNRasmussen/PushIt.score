@@ -46,6 +46,14 @@ class VerifyLoginRequest(BaseModel):
     otp: str
 
 
+class RegisterRequest(BaseModel):
+    name: str
+    email: str
+
+
+class VerifyRegistrationRequest(BaseModel):
+    email: str
+    otp: str
 
 class ChangeEmailRequest(BaseModel):
     email: str
@@ -841,6 +849,369 @@ def send_email_verification_otp(user_account_id: int, user_email_id: int, email:
     return create_and_send_otp(
         user_account_id, user_email_id, "VERIFY_EMAIL", target_email
     )
+
+
+
+
+
+
+# ---------------------------------------------------------------------------
+# Public registration: create account and send verification OTP
+# ---------------------------------------------------------------------------
+
+@auth_router.post("/register/request")
+def request_public_registration(data: RegisterRequest):
+    name = str(data.name or "").strip()
+    email = normalize_email(data.email)
+
+    if not name or len(name) > 100:
+        raise HTTPException(status_code=400, detail="Invalid name")
+
+    if not email or len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise HTTPException(status_code=400, detail="Invalid email address")
+
+    conn = None
+    account_id = None
+    email_id = None
+
+    try:
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+            # Check whether this email is already registered.
+            cur.execute(
+                """
+                SELECT
+                    ue.ID AS UserEmailID,
+                    ue.UserAccountID,
+                    ue.IsVerified,
+                    ua.IsActive
+                FROM UserEmails ue
+                JOIN UserAccounts ua ON ua.ID = ue.UserAccountID
+                WHERE LOWER(ue.Email) = %s
+                FOR UPDATE
+                """,
+                (email,),
+            )
+            existing_email = cur.fetchone()
+
+            if existing_email:
+                if existing_email["IsVerified"]:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Email is already registered"
+                    )
+
+                account_id = existing_email["UserAccountID"]
+                email_id = existing_email["UserEmailID"]
+
+                if not existing_email["IsActive"]:
+                    raise HTTPException(status_code=403, detail="Account is inactive")
+
+            else:
+                # Reuse an existing player if the legacy email matches
+                # and the player does not already have an account.
+                cur.execute(
+                    """
+                    SELECT
+                        u.ID,
+                        ua.ID AS UserAccountID
+                    FROM Users u
+                    LEFT JOIN UserAccounts ua ON ua.UserID = u.ID
+                    WHERE LOWER(u.Email) = %s
+                    LIMIT 1
+                    FOR UPDATE
+                    """,
+                    (email,),
+                )
+                existing_player = cur.fetchone()
+
+                if existing_player and existing_player["UserAccountID"]:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="An account already exists for this player"
+                    )
+
+                if existing_player:
+                    user_id = existing_player["ID"]
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO Users (Navn, Timestamp)
+                        VALUES (%s, UTC_TIMESTAMP())
+                        """,
+                        (name,),
+                    )
+                    user_id = cur.lastrowid
+
+                # Public registrations always receive the USER role.
+                cur.execute(
+                    """
+                    INSERT INTO UserAccounts (UserID, GlobalRole)
+                    VALUES (%s, 'USER')
+                    """,
+                    (user_id,),
+                )
+                account_id = cur.lastrowid
+
+                cur.execute(
+                    """
+                    INSERT INTO UserEmails
+                        (UserAccountID, Email, EmailType, IsVerified, IsPrimary)
+                    VALUES (%s, %s, 'PERSONAL', FALSE, TRUE)
+                    """,
+                    (account_id, email),
+                )
+                email_id = cur.lastrowid
+
+        conn.commit()
+
+        # Send OTP using the existing verification system.
+        create_and_send_otp(
+            account_id,
+            email_id,
+            "VERIFY_EMAIL",
+            email,
+        )
+
+        return {
+            "status": "ok",
+            "message": "Verification code sent",
+        }
+
+    except HTTPException:
+        if conn:
+            conn.rollback()
+        raise
+    except Exception:
+        if conn:
+            conn.rollback()
+        logger.exception("Could not start public registration")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not start registration"
+        )
+    finally:
+        if conn:
+            conn.close()
+
+
+
+
+# ---------------------------------------------------------------------------
+# Public registration: verify email and create login session
+# ---------------------------------------------------------------------------
+
+@auth_router.post("/register/verify")
+def verify_public_registration(data: VerifyRegistrationRequest):
+    validate_otp_format(data.otp)
+    email = normalize_email(data.email)
+    conn = None
+
+    try:
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+            # Find the pending registration.
+            cur.execute(
+                """
+                SELECT
+                    ue.ID AS UserEmailID,
+                    ue.UserAccountID
+                FROM UserEmails ue
+                JOIN UserAccounts ua ON ua.ID = ue.UserAccountID
+                WHERE LOWER(ue.Email) = %s
+                  AND ue.IsVerified = FALSE
+                  AND ua.IsActive = TRUE
+                LIMIT 1
+                FOR UPDATE
+                """,
+                (email,),
+            )
+            record = cur.fetchone()
+
+            if not record:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid or expired code"
+                )
+
+            account_id = record["UserAccountID"]
+            email_id = record["UserEmailID"]
+
+            # Lock the account.
+            cur.execute(
+                """
+                SELECT ID
+                FROM UserAccounts
+                WHERE ID = %s AND IsActive = TRUE
+                FOR UPDATE
+                """,
+                (account_id,),
+            )
+
+            if not cur.fetchone():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid or expired code"
+                )
+
+            # Find the latest unused verification OTP.
+            cur.execute(
+                """
+                SELECT ID, OTPHash, Attempts,
+                       (ExpiresAt > UTC_TIMESTAMP()) AS IsValidTime
+                FROM LoginOTP
+                WHERE UserAccountID = %s
+                  AND UserEmailID = %s
+                  AND Purpose = 'VERIFY_EMAIL'
+                  AND UsedAt IS NULL
+                ORDER BY CreatedAt DESC
+                LIMIT 1
+                FOR UPDATE
+                """,
+                (account_id, email_id),
+            )
+            otp_row = cur.fetchone()
+
+            if (
+                not otp_row
+                or not otp_row["IsValidTime"]
+                or otp_row["Attempts"] >= MAX_OTP_ATTEMPTS
+            ):
+                if otp_row:
+                    cur.execute(
+                        """
+                        UPDATE LoginOTP
+                        SET UsedAt = UTC_TIMESTAMP()
+                        WHERE ID = %s
+                        """,
+                        (otp_row["ID"],),
+                    )
+
+                conn.commit()
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid or expired code"
+                )
+
+            # Count this verification attempt.
+            cur.execute(
+                """
+                UPDATE LoginOTP
+                SET Attempts = Attempts + 1
+                WHERE ID = %s
+                """,
+                (otp_row["ID"],),
+            )
+
+            if not verify_secret(data.otp, otp_row["OTPHash"]):
+                cur.execute(
+                    """
+                    UPDATE LoginOTP
+                    SET UsedAt = CASE
+                        WHEN Attempts + 1 >= %s
+                        THEN UTC_TIMESTAMP()
+                        ELSE UsedAt
+                    END
+                    WHERE ID = %s
+                    """,
+                    (MAX_OTP_ATTEMPTS, otp_row["ID"]),
+                )
+
+                conn.commit()
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid or expired code"
+                )
+
+            # Verify the email and make it the primary login address.
+            cur.execute(
+                """
+                UPDATE UserEmails
+                SET IsVerified = TRUE,
+                    IsPrimary = TRUE,
+                    VerifiedAt = UTC_TIMESTAMP()
+                WHERE ID = %s
+                  AND UserAccountID = %s
+                  AND IsVerified = FALSE
+                """,
+                (email_id, account_id),
+            )
+
+            if cur.rowcount != 1:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Email could not be verified"
+                )
+
+            cur.execute(
+                """
+                UPDATE UserEmails
+                SET IsPrimary = FALSE
+                WHERE UserAccountID = %s
+                  AND ID != %s
+                """,
+                (account_id, email_id),
+            )
+
+            # Consume the OTP.
+            cur.execute(
+                """
+                UPDATE LoginOTP
+                SET UsedAt = UTC_TIMESTAMP()
+                WHERE ID = %s
+                """,
+                (otp_row["ID"],),
+            )
+
+            # Automatically create a login session.
+            access_token = create_session_in_transaction(cur, account_id)
+
+            cur.execute(
+                """
+                SELECT UserID
+                FROM UserAccounts
+                WHERE ID = %s
+                """,
+                (account_id,),
+            )
+            account = cur.fetchone()
+
+        conn.commit()
+
+        return {
+            "status": "ok",
+            "message": "Registration completed",
+            "user_id": account["UserID"],
+            "access_token": access_token,
+            "token_type": "bearer",
+            "expires_in": SESSION_DAYS * 24 * 60 * 60,
+        }
+
+    except HTTPException:
+        if conn:
+            conn.rollback()
+        raise
+
+    except Exception:
+        if conn:
+            conn.rollback()
+
+        logger.exception("Could not verify public registration")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Could not complete registration"
+        )
+
+    finally:
+        if conn:
+            conn.close()
+
+
+
+
 
 
 # ---------------------------------------------------------------------------
