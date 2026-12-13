@@ -1454,6 +1454,72 @@ def request_login(data: LoginRequest):
             conn.close()
 
 
+
+
+@auth_router.post("/verification/request")
+def request_email_verification(data: LoginRequest):
+    email = normalize_email(data.email)
+    conn = None
+
+    try:
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    ue.ID AS UserEmailID,
+                    ue.UserAccountID,
+                    ue.Email
+                FROM UserEmails ue
+                JOIN UserAccounts ua ON ua.ID = ue.UserAccountID
+                WHERE LOWER(ue.Email) = %s
+                  AND ue.IsVerified = FALSE
+                  AND ua.IsActive = TRUE
+                LIMIT 1
+                """,
+                (email,),
+            )
+            record = cur.fetchone()
+
+        if record:
+            create_and_send_otp(
+                record["UserAccountID"],
+                record["UserEmailID"],
+                "VERIFY_EMAIL",
+                record["Email"],
+            )
+
+        return {
+            "status": "ok",
+            "message": "If verification is required, a new email has been sent.",
+        }
+
+    except HTTPException as exc:
+        if exc.status_code == 429:
+            raise
+        raise
+
+    except Exception:
+        logger.exception("Could not request email verification")
+        raise HTTPException(
+            status_code=503,
+            detail="Could not process verification request",
+        )
+
+    finally:
+        if conn:
+            conn.close()
+
+
+
+
+
+
+
+
+
+
 @auth_router.post("/login/verify")
 def verify_login(data: VerifyLoginRequest):
     validate_otp_format(data.otp)
@@ -1734,6 +1800,79 @@ def admin_request_email_change(
     finally:
         if conn:
             conn.close()
+
+
+
+
+
+
+@auth_router.post("/admin/users/{target_user_id}/verification/resend")
+def admin_resend_email_verification(
+    target_user_id: int,
+    authorization: str | None = Header(default=None),
+):
+    actor = get_current_user(authorization)
+    conn = None
+
+    try:
+        conn = get_auth_conn()
+
+        with conn.cursor() as cur:
+            target = authorize_target_email_change(
+                cur, actor, target_user_id
+            )
+
+            cur.execute(
+                """
+                SELECT ID, Email
+                FROM UserEmails
+                WHERE UserAccountID = %s
+                  AND IsVerified = FALSE
+                  AND EmailType = 'PERSONAL'
+                ORDER BY ID DESC
+                LIMIT 1
+                """,
+                (target["UserAccountID"],),
+            )
+            email_record = cur.fetchone()
+
+        if not email_record:
+            raise HTTPException(
+                status_code=400,
+                detail="No unverified email address found",
+            )
+
+        create_and_send_otp(
+            target["UserAccountID"],
+            email_record["ID"],
+            "VERIFY_EMAIL",
+            email_record["Email"],
+        )
+
+        return {
+            "status": "ok",
+            "message": "Verification email sent",
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        logger.exception("Could not resend email verification")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not resend verification email",
+        )
+
+    finally:
+        if conn:
+            conn.close()
+
+
+
+
+
+
 
 
 @auth_router.post("/email/change/request")
