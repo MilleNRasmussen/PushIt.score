@@ -387,6 +387,12 @@ def create_and_send_otp(
     """Persist an OTP, send it, and invalidate it if the provider rejects it."""
     otp = generate_otp()
     otp_hash = hash_secret(otp)
+
+    otp_minutes = (
+    24 * 60
+    if purpose in ("VERIFY_EMAIL", "CHANGE_EMAIL")
+    else 5
+    )
     conn = None
     otp_id = None
 
@@ -437,16 +443,19 @@ def create_and_send_otp(
                 (user_account_id, user_email_id, purpose),
             )
 
+
             cur.execute(
                 """
                 INSERT INTO LoginOTP
                     (UserAccountID, UserEmailID, OTPHash, Purpose, ExpiresAt)
                 VALUES
                     (%s, %s, %s, %s,
-                     DATE_ADD(UTC_TIMESTAMP(), INTERVAL 5 MINUTE))
+                     DATE_ADD(UTC_TIMESTAMP(), INTERVAL %s MINUTE))
                 """,
-                (user_account_id, user_email_id, otp_hash, purpose),
+                (user_account_id, user_email_id, otp_hash, purpose, otp_minutes),
             )
+
+            
             otp_id = cur.lastrowid
 
         conn.commit()
@@ -516,7 +525,12 @@ def create_and_send_otp(
                         <h1 style="letter-spacing:8px">{otp}</h1>
                         {verification_button}
                         
-                        <p>Koden udløber om 5 minutter.</p>
+                        <p> Koden udløber om {
+                                f"{otp_minutes // 60} timer"
+                                if otp_minutes >= 60
+                                else f"{otp_minutes} minutter"
+                            }.
+                        </p>
                         <p>Hvis du ikke har bedt om en kode, kan du ignorere denne mail.</p>
                     </div>
                 """,
