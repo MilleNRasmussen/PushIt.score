@@ -3782,7 +3782,17 @@ def read_users(
                               AND ue.EmailType = 'PERSONAL'
                             ORDER BY ue.IsPrimary DESC, ue.ID DESC
                             LIMIT 1
-                        ) as email
+                        ) as email,
+                        (
+                            SELECT ue.IsVerified
+                            FROM UserAccounts ua
+                            JOIN UserEmails ue
+                                ON ue.UserAccountID = ua.ID
+                            WHERE ua.UserID = u.ID
+                              AND ue.EmailType = 'PERSONAL'
+                            ORDER BY ue.IsPrimary DESC, ue.ID DESC
+                            LIMIT 1
+                        ) as email_verified
                     FROM Users u
                     ORDER BY u.Navn
                 """)
@@ -3802,7 +3812,17 @@ def read_users(
                               AND ue.EmailType = 'PERSONAL'
                             ORDER BY ue.IsPrimary DESC, ue.ID DESC
                             LIMIT 1
-                        ) as email
+                        ) as email,
+                        (
+                            SELECT ue.IsVerified
+                            FROM UserAccounts ua
+                            JOIN UserEmails ue
+                                ON ue.UserAccountID = ua.ID
+                            WHERE ua.UserID = u.ID
+                              AND ue.EmailType = 'PERSONAL'
+                            ORDER BY ue.IsPrimary DESC, ue.ID DESC
+                            LIMIT 1
+                        ) as email_verified
                     FROM Users u
                     LEFT JOIN PlayerGroupMembers pgm
                         ON pgm.PlayerID = u.ID
@@ -3825,7 +3845,17 @@ def read_users(
                               AND ue.EmailType = 'PERSONAL'
                             ORDER BY ue.IsPrimary DESC, ue.ID DESC
                             LIMIT 1
-                        ) as email
+                        ) as email,
+                        (
+                            SELECT ue.IsVerified
+                            FROM UserAccounts ua
+                            JOIN UserEmails ue
+                                ON ue.UserAccountID = ua.ID
+                            WHERE ua.UserID = u.ID
+                              AND ue.EmailType = 'PERSONAL'
+                            ORDER BY ue.IsPrimary DESC, ue.ID DESC
+                            LIMIT 1
+                        ) as email_verified
                     FROM Users u
                     JOIN PlayerGroupMembers pgm
                         ON pgm.PlayerID = u.ID
@@ -3852,7 +3882,17 @@ def read_users(
                               AND ue.EmailType = 'PERSONAL'
                             ORDER BY ue.IsPrimary DESC, ue.ID DESC
                             LIMIT 1
-                        ) as email
+                        ) as email,
+                        (
+                            SELECT ue.IsVerified
+                            FROM UserAccounts ua
+                            JOIN UserEmails ue
+                                ON ue.UserAccountID = ua.ID
+                            WHERE ua.UserID = u.ID
+                              AND ue.EmailType = 'PERSONAL'
+                            ORDER BY ue.IsPrimary DESC, ue.ID DESC
+                            LIMIT 1
+                        ) as email_verified
                     FROM Users u
                     JOIN PlayerGroupMembers pgm
                         ON pgm.PlayerID = u.ID
@@ -3879,7 +3919,17 @@ def read_users(
                               AND ue.EmailType = 'PERSONAL'
                             ORDER BY ue.IsPrimary DESC, ue.ID DESC
                             LIMIT 1
-                        ) as email
+                        ) as email,
+                        (
+                            SELECT ue.IsVerified
+                            FROM UserAccounts ua
+                            JOIN UserEmails ue
+                                ON ue.UserAccountID = ua.ID
+                            WHERE ua.UserID = u.ID
+                              AND ue.EmailType = 'PERSONAL'
+                            ORDER BY ue.IsPrimary DESC, ue.ID DESC
+                            LIMIT 1
+                        ) as email_verified
                     FROM Users u
                     JOIN PlayerGroupMembers pgm
                         ON pgm.PlayerID = u.ID
