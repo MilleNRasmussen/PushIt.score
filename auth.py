@@ -489,6 +489,11 @@ def create_and_send_otp(
         intro = "Indtast denne kode for at logge ind:"
 
 
+
+
+
+
+    
     verification_link = ""
 
     if purpose == "CHANGE_EMAIL":
