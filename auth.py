@@ -152,11 +152,8 @@ def get_bearer_token(authorization: str | None) -> str:
 
 
 
-def get_current_user(authorization: str | None):
-    """
-    Validate the current session and return the authenticated
-    user's identity, global role and club roles.
-    """
+@auth_router.get("/session")
+def get_current_session(authorization: str | None = Header(default=None)):
     token = get_bearer_token(authorization)
     token_hash = hash_session_token(token)
     conn = None
@@ -171,74 +168,64 @@ def get_current_user(authorization: str | None):
                     ua.UserID,
                     ua.ID AS UserAccountID,
                     ua.GlobalRole,
-                    ue.Email,
-                    cc.ID AS CustomerClubID,
-                    cc.ClubID,
-                    cc.ClubName,
-                    ucr.Role AS ClubRole
+                    ue.Email
                 FROM UserSessions us
                 JOIN UserAccounts ua ON ua.ID = us.UserAccountID
                 LEFT JOIN UserEmails ue
                     ON ue.UserAccountID = ua.ID
                    AND ue.IsPrimary = TRUE
                    AND ue.IsVerified = TRUE
-                LEFT JOIN UserClubRoles ucr
-                    ON ucr.UserID = ua.UserID
-                   AND ucr.IsActive = TRUE
-                LEFT JOIN CustomerClub cc
-                    ON cc.ID = ucr.CustomerClubID
-                   AND cc.IsActive = TRUE
                 WHERE us.TokenHash = %s
                   AND us.RevokedAt IS NULL
                   AND us.ExpiresAt > UTC_TIMESTAMP()
                   AND ua.IsActive = TRUE
+                LIMIT 1
                 """,
                 (token_hash,),
             )
+            session = cur.fetchone()
 
-            rows = cur.fetchall()
+            if not session:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Session is invalid or expired"
+                )
 
-        if not rows:
-            raise HTTPException(
-                status_code=401,
-                detail="Session is invalid or expired"
+            cur.execute(
+                """
+                SELECT
+                    ucr.CustomerClubID AS club_id,
+                    cc.ClubName AS club_name,
+                    ucr.Role AS role
+                FROM UserClubRoles ucr
+                JOIN CustomerClub cc
+                    ON cc.ID = ucr.CustomerClubID
+                WHERE ucr.UserID = %s
+                  AND ucr.IsActive = TRUE
+                """,
+                (session["UserID"],),
             )
-
-        user = rows[0]
-        clubs = []
-
-        for row in rows:
-            if row["CustomerClubID"] is not None:
-                clubs.append({
-                    "customer_club_id": row["CustomerClubID"],
-                    "club_id": row["ClubID"],
-                    "club_name": row["ClubName"],
-                    "role": row["ClubRole"]
-                })
+            clubs = cur.fetchall()
 
         return {
-            "user_id": user["UserID"],
-            "user_account_id": user["UserAccountID"],
-            "email": user["Email"],
-            "global_role": user["GlobalRole"],
+            "status": "ok",
+            "user_id": session["UserID"],
+            "email": session["Email"],
+            "global_role": session["GlobalRole"],
             "clubs": clubs
         }
 
     except HTTPException:
         raise
-
-    except Exception:
-        logger.exception("Could not validate current user")
+    except Exception as e:
+        print("Session error:", str(e))
         raise HTTPException(
             status_code=503,
             detail="Could not validate session"
         )
-
     finally:
         if conn:
             conn.close()
-
-
 
 
 
