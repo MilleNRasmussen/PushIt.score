@@ -458,29 +458,101 @@ def update_my_profile(
 
 # ---------- CREATE USER + AVATAR ----------
 
+
 @app.post("/users")
 async def create_user(
     name: str = Form(...),
     email: str = Form(...),
-    avatar: UploadFile | None = File(None)
+    group_ids: str = Form(...),
+    avatar: UploadFile | None = File(None),
+    authorization: str | None = Header(default=None)
 ):
+    user = get_current_user(authorization)
+
+    is_super_admin = user["global_role"] == "SUPER_ADMIN"
+
+    admin_club_ids = [
+        club["club_id"]
+        for club in user["clubs"]
+        if club["role"] == "CLUB_ADMIN"
+    ]
+
+    try:
+        selected_group_ids = list({
+            int(group_id)
+            for group_id in group_ids.split(",")
+            if group_id.strip()
+        })
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Ugyldigt gruppe-ID")
+
+    if not selected_group_ids:
+        raise HTTPException(
+            status_code=400,
+            detail="Vælg mindst én gruppe"
+        )
 
     conn = get_conn()
     cur = conn.cursor()
 
     try:
+        placeholders = ",".join(["%s"] * len(selected_group_ids))
+
+        cur.execute(f"""
+            SELECT ID
+            FROM PlayerGroups
+            WHERE ID IN ({placeholders})
+        """, tuple(selected_group_ids))
+
+        allowed_groups = {
+            row["ID"] for row in cur.fetchall()
+        }
+
+        if allowed_groups != set(selected_group_ids):
+            raise HTTPException(
+                status_code=403,
+                detail="En eller flere grupper findes ikke"
+            )
+
+        if not is_super_admin:
+            if not admin_club_ids:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Administratoradgang kræves"
+                )
+
+            cur.execute(f"""
+                SELECT ID
+                FROM PlayerGroups
+                WHERE ID IN ({placeholders})
+                  AND ClubID IN ({",".join(["%s"] * len(admin_club_ids))})
+            """, tuple(selected_group_ids) + tuple(admin_club_ids))
+
+            authorized_groups = {
+                row["ID"] for row in cur.fetchall()
+            }
+
+            if authorized_groups != set(selected_group_ids):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Du har ikke adgang til alle valgte grupper"
+                )
 
         cur.execute(
-            "INSERT INTO Users (Navn, Email) VALUES (%s,%s)",
+            "INSERT INTO Users (Navn, Email) VALUES (%s, %s)",
             (name, email)
         )
 
         user_id = cur.lastrowid
 
+        for group_id in selected_group_ids:
+            cur.execute("""
+                INSERT INTO PlayerGroupMembers (PlayerID, GroupID)
+                VALUES (%s, %s)
+            """, (user_id, group_id))
+
         if avatar:
-
             os.makedirs("avatars", exist_ok=True)
-
             path = f"avatars/{user_id}.png"
 
             with open(path, "wb") as f:
@@ -488,15 +560,20 @@ async def create_user(
 
         conn.commit()
 
-        return {"status": "ok"}
+        return {
+            "status": "ok",
+            "user_id": user_id
+        }
+
+    except HTTPException:
+        conn.rollback()
+        raise
 
     except Exception as e:
-
         conn.rollback()
-        return {"error": str(e)}
+        raise HTTPException(status_code=500, detail=str(e))
 
     finally:
-
         conn.close()
 
 
@@ -3457,7 +3534,6 @@ def get_player_groups(
                     SELECT ID, Name, ClubID
                     FROM PlayerGroups
                     WHERE ClubID = %s
-                       OR ClubID IS NULL
                     ORDER BY Name
                 """, (club_id,))
             else:
@@ -3476,7 +3552,6 @@ def get_player_groups(
                     SELECT ID, Name, ClubID
                     FROM PlayerGroups
                     WHERE ClubID = %s
-                       OR ClubID IS NULL
                     ORDER BY Name
                 """, (club_id,))
             else:
@@ -3486,7 +3561,6 @@ def get_player_groups(
                     SELECT ID, Name, ClubID
                     FROM PlayerGroups
                     WHERE ClubID IN ({placeholders})
-                       OR ClubID IS NULL
                     ORDER BY Name
                 """, tuple(admin_club_ids))
 
