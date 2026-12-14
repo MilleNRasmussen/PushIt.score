@@ -473,7 +473,7 @@ async def create_user(
 
     admin_club_ids = [
         club["club_id"]
-        for club in user["clubs"]
+        for club in user[""]
         if club["role"] == "CLUB_ADMIN"
     ]
 
@@ -3505,6 +3505,126 @@ def get_admin_clubs(
 
     finally:
         conn.close()
+
+
+
+@app.get("/admin/dashboard")
+def get_admin_dashboard(
+    club_id: int | None = None,
+    authorization: str | None = Header(default=None)
+):
+    user = get_current_user(authorization)
+
+    is_super_admin = user["global_role"] == "SUPER_ADMIN"
+
+    admin_club_ids = [
+        club["club_id"]
+        for club in user["clubs"]
+        if club["role"] == "CLUB_ADMIN"
+    ]
+
+    # Find de virksomheder, brugeren må se
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        if is_super_admin:
+            if club_id is not None:
+                cur.execute("""
+                    SELECT ID, PublicToken
+                    FROM CustomerClub
+                    WHERE ID = %s AND IsActive = 1
+                """, (club_id,))
+            else:
+                cur.execute("""
+                    SELECT ID, PublicToken
+                    FROM CustomerClub
+                    WHERE IsActive = 1
+                """)
+        else:
+            if not admin_club_ids:
+                raise HTTPException(status_code=403, detail="No admin access")
+
+            if club_id is not None:
+                if club_id not in admin_club_ids:
+                    raise HTTPException(status_code=403, detail="Access denied")
+
+                cur.execute("""
+                    SELECT ID, PublicToken
+                    FROM CustomerClub
+                    WHERE ID = %s AND IsActive = 1
+                """, (club_id,))
+            else:
+                placeholders = ",".join(["%s"] * len(admin_club_ids))
+
+                cur.execute(f"""
+                    SELECT ID, PublicToken
+                    FROM CustomerClub
+                    WHERE ID IN ({placeholders})
+                      AND IsActive = 1
+                """, tuple(admin_club_ids))
+
+        clubs = cur.fetchall()
+
+        club_ids = [c["ID"] for c in clubs]
+        tokens = [c["PublicToken"] for c in clubs]
+
+        if not club_ids:
+            return {
+                "players": 0,
+                "groups": 0,
+                "matches_this_month": 0,
+                "corporate_buttons": 0
+            }
+
+        club_placeholders = ",".join(["%s"] * len(club_ids))
+        token_placeholders = ",".join(["%s"] * len(tokens))
+
+        cur.execute(f"""
+            SELECT COUNT(DISTINCT pgm.PlayerID) AS total
+            FROM PlayerGroups pg
+            JOIN PlayerGroupMembers pgm ON pgm.GroupID = pg.ID
+            WHERE pg.ClubID IN ({club_placeholders})
+        """, tuple(club_ids))
+        players = cur.fetchone()["total"]
+
+        cur.execute(f"""
+            SELECT COUNT(*) AS total
+            FROM PlayerGroups
+            WHERE ClubID IN ({club_placeholders})
+        """, tuple(club_ids))
+        groups = cur.fetchone()["total"]
+
+        cur.execute(f"""
+            SELECT COUNT(*) AS total
+            FROM MatchHeader
+            WHERE PublicToken IN ({token_placeholders})
+              AND StartedAt >= DATE_FORMAT(CURDATE(), '%Y-%m-01')
+              AND StartedAt < DATE_FORMAT(
+                  CURDATE() + INTERVAL 1 MONTH, '%Y-%m-01'
+              )
+        """, tuple(tokens))
+        matches = cur.fetchone()["total"]
+
+        cur.execute(f"""
+            SELECT COUNT(*) AS total
+            FROM CorporateButtons
+            WHERE PublicToken IN ({token_placeholders})
+              AND Active = 1
+        """, tuple(tokens))
+        buttons = cur.fetchone()["total"]
+
+        return {
+            "players": players,
+            "groups": groups,
+            "matches_this_month": matches,
+            "corporate_buttons": buttons
+        }
+
+    finally:
+        conn.close()
+
+
 
 # ---------- User groups ----------
 
