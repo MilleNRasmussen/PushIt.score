@@ -3494,7 +3494,7 @@ def get_admin_clubs(
     try:
         cur.execute("""
             SELECT DISTINCT
-                ClubID AS club_id,
+                ID AS club_id,
                 ClubName AS club_name
             FROM CustomerClub
             WHERE IsActive = TRUE
