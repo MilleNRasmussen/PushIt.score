@@ -3599,9 +3599,9 @@ def get_admin_dashboard(
             SELECT COUNT(*) AS total
             FROM MatchHeader
             WHERE PublicToken IN ({token_placeholders})
-              AND StartedAt >= DATE_FORMAT(CURDATE(), '%Y-%m-01')
+              AND StartedAt >= DATE_FORMAT(CURDATE(), '%%Y-%%m-01')
               AND StartedAt < DATE_FORMAT(
-                  CURDATE() + INTERVAL 1 MONTH, '%Y-%m-01'
+                  CURDATE() + INTERVAL 1 MONTH, '%%Y-%%m-01'
               )
         """, tuple(tokens))
         matches = cur.fetchone()["total"]
