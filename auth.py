@@ -148,14 +148,10 @@ def get_bearer_token(authorization: str | None) -> str:
 
 
 
-
-
-
-
-@auth_router.get("/session")
-def get_current_session(authorization: str | None = Header(default=None)):
+def get_current_user(authorization: str | None):
     token = get_bearer_token(authorization)
     token_hash = hash_session_token(token)
+
     conn = None
 
     try:
@@ -183,6 +179,7 @@ def get_current_session(authorization: str | None = Header(default=None)):
                 """,
                 (token_hash,),
             )
+
             session = cur.fetchone()
 
             if not session:
@@ -205,27 +202,23 @@ def get_current_session(authorization: str | None = Header(default=None)):
                 """,
                 (session["UserID"],),
             )
+
             clubs = cur.fetchall()
 
-        return {
-            "status": "ok",
-            "user_id": session["UserID"],
-            "email": session["Email"],
-            "global_role": session["GlobalRole"],
-            "clubs": clubs
-        }
+            return {
+                "user_id": session["UserID"],
+                "user_account_id": session["UserAccountID"],
+                "email": session["Email"],
+                "global_role": session["GlobalRole"],
+                "clubs": clubs,
+            }
 
-    except HTTPException:
-        raise
-    except Exception as e:
-        print("Session error:", str(e))
-        raise HTTPException(
-            status_code=503,
-            detail="Could not validate session"
-        )
     finally:
         if conn:
             conn.close()
+
+
+
 
 
 
