@@ -496,7 +496,7 @@ def create_and_send_otp(
     
     verification_link = ""
 
-    if purpose == "CHANGE_EMAIL":
+    if purpose in ("VERIFY_EMAIL", "CHANGE_EMAIL"):
         frontend_url = os.getenv(
             "FRONTEND_URL",
             "https://pushit.games"
