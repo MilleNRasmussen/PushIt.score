@@ -4609,6 +4609,7 @@ def test_r2_connection(
 
 
 
+
 @app.post("/users/{user_id}/avatar-r2")
 async def upload_avatar_r2(
     user_id: int,
@@ -4617,19 +4618,21 @@ async def upload_avatar_r2(
 ):
     user = get_current_user(authorization)
 
-    # Første test begrænses til Superadmin
+    # Kun Superadmin må bruge R2-upload under test
     if user["global_role"] != "SUPER_ADMIN":
         raise HTTPException(
             status_code=403,
             detail="Superadmin adgang kræves"
         )
 
+    # Kontrollér filtype
     if avatar.content_type != "image/png":
         raise HTTPException(
             status_code=400,
             detail="Kun PNG-filer accepteres"
         )
 
+    # Læs originalfilen
     image_data = await avatar.read()
 
     if not image_data:
@@ -4638,12 +4641,16 @@ async def upload_avatar_r2(
             detail="Filen er tom"
         )
 
-    if len(image_data) > 5 * 1024 * 1024:
+    original_size = len(image_data)
+
+    # Maksimal uploadstørrelse: 10 MB
+    if original_size > 10 * 1024 * 1024:
         raise HTTPException(
             status_code=400,
-            detail="Maksimal filstørrelse er 5 MB"
+            detail="Maksimal filstørrelse er 10 MB"
         )
 
+    # Kontrollér at brugeren eksisterer
     conn = get_conn()
     cur = conn.cursor()
 
@@ -4663,6 +4670,42 @@ async def upload_avatar_r2(
         conn.close()
 
     try:
+        # Åbn og verificér billedet
+        image = Image.open(BytesIO(image_data))
+
+        if image.format != "PNG":
+            raise HTTPException(
+                status_code=400,
+                detail="Filen er ikke et gyldigt PNG-billede"
+            )
+
+        image.load()
+
+        # Gem originale dimensioner
+        original_width, original_height = image.size
+
+        # Skaler ned til maksimalt 700 x 700
+        # Bevarer billedets proportioner og forstørrer ikke
+        image.thumbnail(
+            (700, 700),
+            Image.Resampling.LANCZOS
+        )
+
+        # Optimer PNG
+        output = BytesIO()
+
+        image.save(
+            output,
+            format="PNG",
+            optimize=True,
+            compress_level=9
+        )
+
+        optimized_data = output.getvalue()
+
+        optimized_size = len(optimized_data)
+
+        # Opret forbindelse til Cloudflare R2
         s3 = boto3.client(
             "s3",
             endpoint_url=(
@@ -4675,15 +4718,19 @@ async def upload_avatar_r2(
         )
 
         bucket = os.environ["R2_BUCKET_NAME"]
+
+        # Samme filnavn som tidligere test
         key = f"avatars/{user_id}.png"
 
+        # Upload optimeret billede
         s3.put_object(
             Bucket=bucket,
             Key=key,
-            Body=image_data,
+            Body=optimized_data,
             ContentType="image/png"
         )
 
+        # Offentlig URL
         public_url = (
             os.environ["R2_PUBLIC_BASE_URL"].rstrip("/")
             + "/"
@@ -4694,8 +4741,17 @@ async def upload_avatar_r2(
             "status": "ok",
             "user_id": user_id,
             "object_key": key,
-            "avatar_url": public_url
+            "avatar_url": public_url,
+            "original_size_kb": round(original_size / 1024, 2),
+            "optimized_size_kb": round(optimized_size / 1024, 2),
+            "original_width": original_width,
+            "original_height": original_height,
+            "optimized_width": image.width,
+            "optimized_height": image.height
         }
+
+    except HTTPException:
+        raise
 
     except Exception as e:
         print("R2 AVATAR ERROR:", str(e), flush=True)
