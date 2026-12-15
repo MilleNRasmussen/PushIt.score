@@ -4,6 +4,7 @@ import resend
 import json
 import asyncio
 import time
+import boto3
 from fastapi import FastAPI, Request, UploadFile, File, Form, Header, HTTPException 
 from typing import List, Optional
 from pydantic import BaseModel
