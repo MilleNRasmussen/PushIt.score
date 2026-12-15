@@ -4532,3 +4532,76 @@ def get_match_button_points(match_id: int):
     finally:
         cur.close()
         conn.close()
+
+
+
+@app.post("/admin/r2-test")
+def test_r2_connection(
+    authorization: str | None = Header(default=None)
+):
+    user = get_current_user(authorization)
+
+    if user["global_role"] != "SUPER_ADMIN":
+        raise HTTPException(
+            status_code=403,
+            detail="Superadmin adgang kræves"
+        )
+
+    required = [
+        "R2_ACCOUNT_ID",
+        "R2_ACCESS_KEY_ID",
+        "R2_SECRET_ACCESS_KEY",
+        "R2_BUCKET_NAME",
+        "R2_PUBLIC_BASE_URL"
+    ]
+
+    missing = [key for key in required if not os.getenv(key)]
+
+    if missing:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Manglende R2 environment variables: {missing}"
+        )
+
+    try:
+        s3 = boto3.client(
+            "s3",
+            endpoint_url=(
+                f"https://{os.environ['R2_ACCOUNT_ID']}"
+                ".r2.cloudflarestorage.com"
+            ),
+            aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+            aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+            region_name="auto"
+        )
+
+        bucket = os.environ["R2_BUCKET_NAME"]
+        key = "r2-test/connection-test.txt"
+
+        s3.put_object(
+            Bucket=bucket,
+            Key=key,
+            Body=b"PushIT R2 connection test OK",
+            ContentType="text/plain"
+        )
+
+        public_url = (
+            os.environ["R2_PUBLIC_BASE_URL"].rstrip("/")
+            + "/"
+            + key
+        )
+
+        return {
+            "status": "ok",
+            "message": "R2 upload successful",
+            "object_key": key,
+            "public_url": public_url
+        }
+
+    except Exception as e:
+        print("R2 TEST ERROR:", str(e), flush=True)
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"R2 test failed: {str(e)}"
+        )
