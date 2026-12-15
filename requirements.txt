@@ -5,3 +5,4 @@ APScheduler==3.10.4
 python-multipart
 argon2-cffi
 resend
+boto3
