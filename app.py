@@ -4615,6 +4615,7 @@ def test_r2_connection(
 
 
 
+
 @app.post("/users/{user_id}/avatar-r2")
 async def upload_avatar_r2(
     user_id: int,
@@ -4752,12 +4753,6 @@ async def upload_avatar_r2(
                 """,
                 (public_url, user_id)
             )
-
-            if cur.rowcount != 1:
-                raise HTTPException(
-                    status_code=404,
-                    detail="Bruger ikke fundet ved databaseopdatering"
-                )
 
             conn.commit()
 
