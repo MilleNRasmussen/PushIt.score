@@ -3967,7 +3967,10 @@ def read_users(
                     SELECT
                         u.ID as id,
                         u.Navn as name,
-                        CONCAT('/avatars/', u.ID, '.png') as avatar,
+                        COALESCE(
+                            NULLIF(u.AvatarR2CloudFlare, ''),
+                            CONCAT('/avatars/', u.ID, '.png')
+                        ) as avatar,
                         IF(u.ButtonID IS NULL, 0, 1) as has_flic,
                         (
                             SELECT ue.Email
@@ -3997,7 +4000,10 @@ def read_users(
                     SELECT
                         u.ID as id,
                         u.Navn as name,
-                        CONCAT('/avatars/', u.ID, '.png') as avatar,
+                        COALESCE(
+                            NULLIF(u.AvatarR2CloudFlare, ''),
+                            CONCAT('/avatars/', u.ID, '.png')
+                        ) as avatar,
                         IF(u.ButtonID IS NULL, 0, 1) as has_flic,
                         (
                             SELECT ue.Email
@@ -4030,7 +4036,10 @@ def read_users(
                     SELECT DISTINCT
                         u.ID as id,
                         u.Navn as name,
-                        CONCAT('/avatars/', u.ID, '.png') as avatar,
+                        COALESCE(
+                            NULLIF(u.AvatarR2CloudFlare, ''),
+                            CONCAT('/avatars/', u.ID, '.png')
+                        ) as avatar,
                         IF(u.ButtonID IS NULL, 0, 1) as has_flic,
                         (
                             SELECT ue.Email
@@ -4067,7 +4076,10 @@ def read_users(
                     SELECT DISTINCT
                         u.ID as id,
                         u.Navn as name,
-                        CONCAT('/avatars/', u.ID, '.png') as avatar,
+                        COALESCE(
+                            NULLIF(u.AvatarR2CloudFlare, ''),
+                            CONCAT('/avatars/', u.ID, '.png')
+                        ) as avatar,
                         IF(u.ButtonID IS NULL, 0, 1) as has_flic,
                         (
                             SELECT ue.Email
@@ -4104,7 +4116,10 @@ def read_users(
                     SELECT DISTINCT
                         u.ID as id,
                         u.Navn as name,
-                        CONCAT('/avatars/', u.ID, '.png') as avatar,
+                        COALESCE(
+                            NULLIF(u.AvatarR2CloudFlare, ''),
+                            CONCAT('/avatars/', u.ID, '.png')
+                        ) as avatar,
                         IF(u.ButtonID IS NULL, 0, 1) as has_flic,
                         (
                             SELECT ue.Email
