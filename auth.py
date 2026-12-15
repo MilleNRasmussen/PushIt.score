@@ -148,6 +148,7 @@ def get_bearer_token(authorization: str | None) -> str:
 
 
 
+
 def get_current_user(authorization: str | None):
     token = get_bearer_token(authorization)
     token_hash = hash_session_token(token)
@@ -188,17 +189,19 @@ def get_current_user(authorization: str | None):
                     detail="Session is invalid or expired"
                 )
 
+            # Hent brugerens organisationer og roller
             cur.execute(
                 """
                 SELECT
-                    ucr.CustomerClubID AS club_id,
-                    cc.ClubName AS club_name,
+                    ucr.ClubID AS club_id,
+                    c.ClubName AS club_name,
                     ucr.Role AS role
                 FROM UserClubRoles ucr
-                JOIN CustomerClub cc
-                    ON cc.ID = ucr.CustomerClubID
+                JOIN Clubs c
+                    ON c.ID = ucr.ClubID
                 WHERE ucr.UserID = %s
                   AND ucr.IsActive = TRUE
+                  AND c.IsActive = TRUE
                 """,
                 (session["UserID"],),
             )
@@ -263,6 +266,9 @@ def require_club_admin(
 
 
 
+
+
+
 def authorize_target_email_change(cur, actor: dict, target_user_id: int):
     """Return the active target account after checking email-change rights."""
     cur.execute(
@@ -284,17 +290,19 @@ def authorize_target_email_change(cur, actor: dict, target_user_id: int):
             detail="Player or active account not found",
         )
 
-    # A user may always manage their own email through this endpoint too.
+    # A user may always manage their own email.
     if target_user_id == actor["user_id"]:
         return target
 
     if actor["global_role"] == "SUPER_ADMIN":
         return target
 
+    # Administratorens organisations-ID'er.
     admin_club_ids = {
         club["club_id"]
         for club in actor["clubs"]
-        if club["role"] == "CLUB_ADMIN" and club["club_id"] is not None
+        if club["role"] == "CLUB_ADMIN"
+        and club["club_id"] is not None
     }
 
     if not admin_club_ids:
@@ -303,18 +311,26 @@ def authorize_target_email_change(cur, actor: dict, target_user_id: int):
             detail="You do not have permission to change this player's email",
         )
 
+    # PlayerGroups.ClubID er CustomerClub.ID (QR-ID).
+    # Oversæt derfor til Clubs.ID via CustomerClub.ClubID.
     cur.execute(
         """
-        SELECT DISTINCT pg.ClubID
+        SELECT DISTINCT cc.ClubID
         FROM PlayerGroupMembers pgm
-        JOIN PlayerGroups pg ON pg.ID = pgm.GroupID
+        JOIN PlayerGroups pg
+            ON pg.ID = pgm.GroupID
+        JOIN CustomerClub cc
+            ON cc.ID = pg.ClubID
         WHERE pgm.PlayerID = %s
           AND pg.ClubID IS NOT NULL
         """,
         (target_user_id,),
     )
+
     target_club_ids = {
-        row["ClubID"] for row in cur.fetchall() if row["ClubID"] is not None
+        row["ClubID"]
+        for row in cur.fetchall()
+        if row["ClubID"] is not None
     }
 
     if not admin_club_ids.intersection(target_club_ids):
@@ -324,8 +340,6 @@ def authorize_target_email_change(cur, actor: dict, target_user_id: int):
         )
 
     return target
-
-
 
 
 
