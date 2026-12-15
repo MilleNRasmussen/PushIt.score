@@ -4536,6 +4536,7 @@ def get_match_button_points(match_id: int):
 
 
 
+
 @app.post("/admin/r2-test")
 def test_r2_connection(
     authorization: str | None = Header(default=None)
@@ -4556,7 +4557,10 @@ def test_r2_connection(
         "R2_PUBLIC_BASE_URL"
     ]
 
-    missing = [key for key in required if not os.getenv(key)]
+    missing = [
+        key for key in required
+        if not os.getenv(key)
+    ]
 
     if missing:
         raise HTTPException(
@@ -4604,8 +4608,9 @@ def test_r2_connection(
 
         raise HTTPException(
             status_code=500,
-            detail=f"R2 test failed: {str(e)}" 
+            detail=f"R2 test failed: {str(e)}"
         )
+
 
 
 
@@ -4702,7 +4707,6 @@ async def upload_avatar_r2(
         )
 
         optimized_data = output.getvalue()
-
         optimized_size = len(optimized_data)
 
         # Opret forbindelse til Cloudflare R2
@@ -4718,8 +4722,6 @@ async def upload_avatar_r2(
         )
 
         bucket = os.environ["R2_BUCKET_NAME"]
-
-        # Samme filnavn som tidligere test
         key = f"avatars/{user_id}.png"
 
         # Upload optimeret billede
@@ -4737,11 +4739,41 @@ async def upload_avatar_r2(
             + key
         )
 
+        # Gem R2 URL i databasen
+        conn = get_conn()
+        cur = conn.cursor()
+
+        try:
+            cur.execute(
+                """
+                UPDATE Users
+                SET AvatarR2CloudFlare = %s
+                WHERE ID = %s
+                """,
+                (public_url, user_id)
+            )
+
+            if cur.rowcount != 1:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Bruger ikke fundet ved databaseopdatering"
+                )
+
+            conn.commit()
+
+        except Exception:
+            conn.rollback()
+            raise
+
+        finally:
+            conn.close()
+
         return {
             "status": "ok",
             "user_id": user_id,
             "object_key": key,
             "avatar_url": public_url,
+            "database_updated": True,
             "original_size_kb": round(original_size / 1024, 2),
             "optimized_size_kb": round(optimized_size / 1024, 2),
             "original_width": original_width,
