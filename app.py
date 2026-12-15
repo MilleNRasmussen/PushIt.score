@@ -4603,5 +4603,5 @@ def test_r2_connection(
 
         raise HTTPException(
             status_code=500,
-            detail=f"R2 test failed: {str(e)}"
+            detail=f"R2 test failed: {str(e)}" 
         )
