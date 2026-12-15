@@ -4605,3 +4605,101 @@ def test_r2_connection(
             status_code=500,
             detail=f"R2 test failed: {str(e)}" 
         )
+
+
+
+@app.post("/users/{user_id}/avatar-r2")
+async def upload_avatar_r2(
+    user_id: int,
+    avatar: UploadFile = File(...),
+    authorization: str | None = Header(default=None)
+):
+    user = get_current_user(authorization)
+
+    # Første test begrænses til Superadmin
+    if user["global_role"] != "SUPER_ADMIN":
+        raise HTTPException(
+            status_code=403,
+            detail="Superadmin adgang kræves"
+        )
+
+    if avatar.content_type != "image/png":
+        raise HTTPException(
+            status_code=400,
+            detail="Kun PNG-filer accepteres"
+        )
+
+    image_data = await avatar.read()
+
+    if not image_data:
+        raise HTTPException(
+            status_code=400,
+            detail="Filen er tom"
+        )
+
+    if len(image_data) > 5 * 1024 * 1024:
+        raise HTTPException(
+            status_code=400,
+            detail="Maksimal filstørrelse er 5 MB"
+        )
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        cur.execute(
+            "SELECT ID FROM Users WHERE ID = %s",
+            (user_id,)
+        )
+
+        if not cur.fetchone():
+            raise HTTPException(
+                status_code=404,
+                detail="Bruger ikke fundet"
+            )
+
+    finally:
+        conn.close()
+
+    try:
+        s3 = boto3.client(
+            "s3",
+            endpoint_url=(
+                f"https://{os.environ['R2_ACCOUNT_ID']}"
+                ".r2.cloudflarestorage.com"
+            ),
+            aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+            aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+            region_name="auto"
+        )
+
+        bucket = os.environ["R2_BUCKET_NAME"]
+        key = f"avatars/{user_id}.png"
+
+        s3.put_object(
+            Bucket=bucket,
+            Key=key,
+            Body=image_data,
+            ContentType="image/png"
+        )
+
+        public_url = (
+            os.environ["R2_PUBLIC_BASE_URL"].rstrip("/")
+            + "/"
+            + key
+        )
+
+        return {
+            "status": "ok",
+            "user_id": user_id,
+            "object_key": key,
+            "avatar_url": public_url
+        }
+
+    except Exception as e:
+        print("R2 AVATAR ERROR:", str(e), flush=True)
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Avatar upload fejlede: {str(e)}"
+        )
