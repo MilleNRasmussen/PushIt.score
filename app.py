@@ -4615,30 +4615,37 @@ def test_r2_connection(
 
 
 
-
 @app.post("/users/{user_id}/avatar-r2")
 async def upload_avatar_r2(
     user_id: int,
     avatar: UploadFile = File(...),
     authorization: str | None = Header(default=None)
 ):
+    # --------------------------------------------------
+    # 1. LOGIN OG ADGANGSKONTROL
+    # --------------------------------------------------
+
     user = get_current_user(authorization)
 
-    # Kun Superadmin må bruge R2-upload under test
-    if user["global_role"] != "SUPER_ADMIN":
-        raise HTTPException(
-            status_code=403,
-            detail="Superadmin adgang kræves"
-        )
+    is_super_admin = user["global_role"] == "SUPER_ADMIN"
 
-    # Kontrollér filtype
+    admin_club_ids = {
+        club["club_id"]
+        for club in user.get("clubs", [])
+        if club["role"] == "CLUB_ADMIN"
+        and club["club_id"] is not None
+    }
+
+    # --------------------------------------------------
+    # 2. VALIDER FILEN
+    # --------------------------------------------------
+
     if avatar.content_type != "image/png":
         raise HTTPException(
             status_code=400,
             detail="Kun PNG-filer accepteres"
         )
 
-    # Læs originalfilen
     image_data = await avatar.read()
 
     if not image_data:
@@ -4656,27 +4663,74 @@ async def upload_avatar_r2(
             detail="Maksimal filstørrelse er 10 MB"
         )
 
-    # Kontrollér at brugeren eksisterer
+    # --------------------------------------------------
+    # 3. KONTROLLER SPILLER OG ADMINRETTIGHEDER
+    # --------------------------------------------------
+
     conn = get_conn()
     cur = conn.cursor()
 
     try:
         cur.execute(
-            "SELECT ID FROM Users WHERE ID = %s",
+            """
+            SELECT ID
+            FROM Users
+            WHERE ID = %s
+            """,
             (user_id,)
         )
 
-        if not cur.fetchone():
+        player = cur.fetchone()
+
+        if not player:
             raise HTTPException(
                 status_code=404,
                 detail="Bruger ikke fundet"
             )
 
+        # Club Admin må kun uploade til spillere
+        # med medlemskab i egen klub.
+
+        if not is_super_admin:
+
+            if not admin_club_ids:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Administratoradgang kræves"
+                )
+
+            placeholders = ",".join(
+                ["%s"] * len(admin_club_ids)
+            )
+
+            cur.execute(
+                f"""
+                SELECT COUNT(*) AS player_count
+                FROM PlayerGroupMembers pgm
+                JOIN PlayerGroups pg
+                    ON pg.ID = pgm.GroupID
+                WHERE pgm.PlayerID = %s
+                  AND pg.ClubID IN ({placeholders})
+                """,
+                (user_id, *admin_club_ids)
+            )
+
+            result = cur.fetchone()
+
+            if not result or result["player_count"] == 0:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Du har ikke adgang til denne spiller"
+                )
+
     finally:
         conn.close()
 
+    # --------------------------------------------------
+    # 4. OPTIMER BILLEDET
+    # --------------------------------------------------
+
     try:
-        # Åbn og verificér billedet
         image = Image.open(BytesIO(image_data))
 
         if image.format != "PNG":
@@ -4687,17 +4741,15 @@ async def upload_avatar_r2(
 
         image.load()
 
-        # Gem originale dimensioner
-        original_width, original_height = image.size
-
-        # Skaler ned til maksimalt 700 x 700
-        # Bevarer billedets proportioner og forstørrer ikke
+        # Skaler ned til maksimalt 700 x 700.
+        # Billedets proportioner bevares.
         image.thumbnail(
             (700, 700),
             Image.Resampling.LANCZOS
         )
 
-        # Optimer PNG
+        width, height = image.size
+
         output = BytesIO()
 
         image.save(
@@ -4708,9 +4760,25 @@ async def upload_avatar_r2(
         )
 
         optimized_data = output.getvalue()
+
         optimized_size = len(optimized_data)
 
-        # Opret forbindelse til Cloudflare R2
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        print("IMAGE PROCESSING ERROR:", str(e), flush=True)
+
+        raise HTTPException(
+            status_code=400,
+            detail="Billedet kunne ikke behandles"
+        )
+
+    # --------------------------------------------------
+    # 5. UPLOAD TIL CLOUDFLARE R2
+    # --------------------------------------------------
+
+    try:
         s3 = boto3.client(
             "s3",
             endpoint_url=(
@@ -4723,9 +4791,9 @@ async def upload_avatar_r2(
         )
 
         bucket = os.environ["R2_BUCKET_NAME"]
+
         key = f"avatars/{user_id}.png"
 
-        # Upload optimeret billede
         s3.put_object(
             Bucket=bucket,
             Key=key,
@@ -4733,57 +4801,65 @@ async def upload_avatar_r2(
             ContentType="image/png"
         )
 
-        # Offentlig URL
         public_url = (
             os.environ["R2_PUBLIC_BASE_URL"].rstrip("/")
             + "/"
             + key
         )
 
-        # Gem R2 URL i databasen
-        conn = get_conn()
-        cur = conn.cursor()
-
-        try:
-            cur.execute(
-                """
-                UPDATE Users
-                SET AvatarR2CloudFlare = %s
-                WHERE ID = %s
-                """,
-                (public_url, user_id)
-            )
-
-            conn.commit()
-
-        except Exception:
-            conn.rollback()
-            raise
-
-        finally:
-            conn.close()
-
-        return {
-            "status": "ok",
-            "user_id": user_id,
-            "object_key": key,
-            "avatar_url": public_url,
-            "database_updated": True,
-            "original_size_kb": round(original_size / 1024, 2),
-            "optimized_size_kb": round(optimized_size / 1024, 2),
-            "original_width": original_width,
-            "original_height": original_height,
-            "optimized_width": image.width,
-            "optimized_height": image.height
-        }
-
-    except HTTPException:
-        raise
-
     except Exception as e:
         print("R2 AVATAR ERROR:", str(e), flush=True)
 
         raise HTTPException(
             status_code=500,
-            detail=f"Avatar upload fejlede: {str(e)}"
+            detail="Avatar kunne ikke uploades til Cloudflare R2"
         )
+
+    # --------------------------------------------------
+    # 6. GEM URL I DATABASE
+    # --------------------------------------------------
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        cur.execute(
+            """
+            UPDATE Users
+            SET AvatarR2CloudFlare = %s
+            WHERE ID = %s
+            """,
+            (public_url, user_id)
+        )
+
+        conn.commit()
+
+    except Exception as e:
+        conn.rollback()
+
+        print("AVATAR DATABASE ERROR:", str(e), flush=True)
+
+        raise HTTPException(
+            status_code=500,
+            detail="Billedet blev uploadet, men URL kunne ikke gemmes i databasen"
+        )
+
+    finally:
+        conn.close()
+
+    # --------------------------------------------------
+    # 7. RETURNER RESULTAT
+    # --------------------------------------------------
+
+    return {
+        "status": "ok",
+        "user_id": user_id,
+        "object_key": key,
+        "avatar_url": public_url,
+        "original_size_kb": round(original_size / 1024, 2),
+        "optimized_size_kb": round(optimized_size / 1024, 2),
+        "width": width,
+        "height": height
+    }
+
+
