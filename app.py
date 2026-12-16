@@ -524,12 +524,16 @@ async def create_user(
                 )
 
             cur.execute(f"""
-                SELECT ID
-                FROM PlayerGroups
-                WHERE ID IN ({placeholders})
-                  AND ClubID IN ({",".join(["%s"] * len(admin_club_ids))})
+                SELECT pg.ID
+                FROM PlayerGroups pg
+                JOIN CustomerClub cc
+                    ON cc.ID = pg.ClubID
+                WHERE pg.ID IN ({placeholders})
+                  AND cc.ClubID IN ({",".join(["%s"] * len(admin_club_ids))})
             """, tuple(selected_group_ids) + tuple(admin_club_ids))
 
+
+            
             authorized_groups = {
                 row["ID"] for row in cur.fetchall()
             }
@@ -3675,6 +3679,7 @@ def get_admin_dashboard(
 # ---------- User groups ----------
 
 
+
 @app.get("/player-groups")
 def get_player_groups(
     club_id: int | None = None,
@@ -3694,6 +3699,7 @@ def get_player_groups(
     cur = conn.cursor()
 
     try:
+        # SUPER_ADMIN kan se alle grupper eller filtrere på et QR-ID.
         if is_super_admin:
             if club_id is not None:
                 cur.execute("""
@@ -3709,27 +3715,47 @@ def get_player_groups(
                     ORDER BY Name
                 """)
 
+        # CLUB_ADMIN kan kun se grupper i egne organisationer.
         elif admin_club_ids:
             if club_id is not None:
-                if club_id not in admin_club_ids:
+                # club_id er et QR-ID. Find organisationen bag QR-koden.
+                cur.execute("""
+                    SELECT ClubID
+                    FROM CustomerClub
+                    WHERE ID = %s
+                    LIMIT 1
+                """, (club_id,))
+
+                qr_club = cur.fetchone()
+
+                if not qr_club or qr_club["ClubID"] not in admin_club_ids:
                     return []
 
+                # Hent grupper til det konkrete QR-ID.
                 cur.execute("""
                     SELECT ID, Name, ClubID
                     FROM PlayerGroups
                     WHERE ClubID = %s
                     ORDER BY Name
                 """, (club_id,))
+
             else:
+                # Hent grupper fra alle QR-koder i organisationerne.
                 placeholders = ",".join(["%s"] * len(admin_club_ids))
 
                 cur.execute(f"""
-                    SELECT ID, Name, ClubID
-                    FROM PlayerGroups
-                    WHERE ClubID IN ({placeholders})
-                    ORDER BY Name
+                    SELECT
+                        pg.ID,
+                        pg.Name,
+                        pg.ClubID
+                    FROM PlayerGroups pg
+                    JOIN CustomerClub cc
+                        ON cc.ID = pg.ClubID
+                    WHERE cc.ClubID IN ({placeholders})
+                    ORDER BY pg.Name
                 """, tuple(admin_club_ids))
 
+        # Almindelige brugere ser kun egne grupper.
         else:
             if club_id is not None:
                 cur.execute("""
@@ -3757,9 +3783,11 @@ def get_player_groups(
         conn.close()
 
 
+
 class PlayerGroupCreate(BaseModel):
     name: str
     club_id: int | None = None
+
 
 
 
@@ -3769,19 +3797,42 @@ def create_player_group(
     data: PlayerGroupCreate,
     authorization: str | None = Header(default=None)
 ):
-    # Kontroller brugerens rolle
-    if data.club_id is None:
-        # Globale grupper må kun oprettes af SUPER_ADMIN
-        require_super_admin(authorization)
-    else:
-        # Klubgrupper må oprettes af SUPER_ADMIN
-        # eller CLUB_ADMIN for den pågældende klub
-        require_club_admin(authorization, data.club_id)
-
     conn = get_conn()
     cur = conn.cursor()
 
     try:
+        if data.club_id is None:
+            # Globale grupper må kun oprettes af SUPER_ADMIN.
+            require_super_admin(authorization)
+
+        else:
+            # SUPER_ADMIN må oprette grupper på alle QR-koder.
+            user = get_current_user(authorization)
+
+            if user["global_role"] != "SUPER_ADMIN":
+                # data.club_id er QR-ID.
+                # Find organisationen bag QR-koden.
+                cur.execute("""
+                    SELECT ClubID
+                    FROM CustomerClub
+                    WHERE ID = %s
+                    LIMIT 1
+                """, (data.club_id,))
+
+                qr_club = cur.fetchone()
+
+                if not qr_club:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="QR club not found"
+                    )
+
+                # require_club_admin forventer organisations-ID.
+                require_club_admin(
+                    authorization,
+                    qr_club["ClubID"]
+                )
+
         cur.execute("""
             INSERT INTO PlayerGroups
             (
@@ -3805,14 +3856,19 @@ def create_player_group(
             "success": True
         }
 
+    except HTTPException:
+        conn.rollback()
+        raise
+
     except Exception as e:
         conn.rollback()
-        return {"error": str(e)}
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
 
     finally:
         conn.close()
-
-
 
 
 
