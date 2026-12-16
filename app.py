@@ -1192,7 +1192,7 @@ async def flic_webhook_home(request: Request):
 
         if button["type"] == "player":
             print("CASE: PLAYER", flush=True)
-            broadcast_known(button_id, button["name"])
+            broadcast_known(button_id, button["player_id"], button["name"])
 
         if button["type"] == "corporate":
             print("CASE: CORPORATE", flush=True)
@@ -1249,7 +1249,7 @@ async def flic_webhook_away(request: Request):
             return {"status": "pairing"}
 
         if button["type"] == "player":
-            broadcast_known(button_id, button["name"])
+            broadcast_known(button_id, button["player_id"], button["name"])
 
         if button["type"] == "corporate":
             broadcast_corporate(
