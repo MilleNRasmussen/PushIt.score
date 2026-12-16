@@ -475,7 +475,7 @@ async def create_user(
 
     admin_club_ids = [
         club["club_id"]
-        for club in user[""]
+        for club in user["clubs"]
         if club["role"] == "CLUB_ADMIN"
     ]
 
@@ -3514,6 +3514,7 @@ def get_admin_clubs(
 
 
 
+
 @app.get("/admin/dashboard")
 def get_admin_dashboard(
     club_id: int | None = None,
@@ -3529,7 +3530,6 @@ def get_admin_dashboard(
         if club["role"] == "CLUB_ADMIN"
     ]
 
-    # Find de virksomheder, brugeren må se
     conn = get_conn()
     cur = conn.cursor()
 
@@ -3539,7 +3539,7 @@ def get_admin_dashboard(
                 cur.execute("""
                     SELECT ID, PublicToken
                     FROM CustomerClub
-                    WHERE ID = %s AND IsActive = 1
+                    WHERE ClubID = %s AND IsActive = 1
                 """, (club_id,))
             else:
                 cur.execute("""
@@ -3547,6 +3547,7 @@ def get_admin_dashboard(
                     FROM CustomerClub
                     WHERE IsActive = 1
                 """)
+
         else:
             if not admin_club_ids:
                 raise HTTPException(status_code=403, detail="No admin access")
@@ -3558,7 +3559,7 @@ def get_admin_dashboard(
                 cur.execute("""
                     SELECT ID, PublicToken
                     FROM CustomerClub
-                    WHERE ID = %s AND IsActive = 1
+                    WHERE ClubID = %s AND IsActive = 1
                 """, (club_id,))
             else:
                 placeholders = ",".join(["%s"] * len(admin_club_ids))
@@ -3566,16 +3567,16 @@ def get_admin_dashboard(
                 cur.execute(f"""
                     SELECT ID, PublicToken
                     FROM CustomerClub
-                    WHERE ID IN ({placeholders})
+                    WHERE ClubID IN ({placeholders})
                       AND IsActive = 1
                 """, tuple(admin_club_ids))
 
-        clubs = cur.fetchall()
+        qr_club_ids = [c["ID"] for c in cur.fetchall()]
+        tokens = [c["PublicToken"] for c in cur.fetchall()] if False else []
 
-        club_ids = [c["ID"] for c in clubs]
-        tokens = [c["PublicToken"] for c in clubs]
-
-        if not club_ids:
+        # Hent QR-posterne igen, så både ID'er og tokens kommer fra samme resultat.
+        # (Resultatet ovenfor er allerede hentet; derfor bruges listerne nedenfor.)
+        if not qr_club_ids:
             return {
                 "players": 0,
                 "groups": 0,
@@ -3583,22 +3584,31 @@ def get_admin_dashboard(
                 "corporate_buttons": 0
             }
 
-        club_placeholders = ",".join(["%s"] * len(club_ids))
+        # Hent tokens for de fundne QR-ID'er
+        placeholders = ",".join(["%s"] * len(qr_club_ids))
+        cur.execute(f"""
+            SELECT PublicToken
+            FROM CustomerClub
+            WHERE ID IN ({placeholders})
+        """, tuple(qr_club_ids))
+        tokens = [c["PublicToken"] for c in cur.fetchall()]
+
+        qr_placeholders = ",".join(["%s"] * len(qr_club_ids))
         token_placeholders = ",".join(["%s"] * len(tokens))
 
         cur.execute(f"""
             SELECT COUNT(DISTINCT pgm.PlayerID) AS total
             FROM PlayerGroups pg
             JOIN PlayerGroupMembers pgm ON pgm.GroupID = pg.ID
-            WHERE pg.ClubID IN ({club_placeholders})
-        """, tuple(club_ids))
+            WHERE pg.ClubID IN ({qr_placeholders})
+        """, tuple(qr_club_ids))
         players = cur.fetchone()["total"]
 
         cur.execute(f"""
             SELECT COUNT(*) AS total
             FROM PlayerGroups
-            WHERE ClubID IN ({club_placeholders})
-        """, tuple(club_ids))
+            WHERE ClubID IN ({qr_placeholders})
+        """, tuple(qr_club_ids))
         groups = cur.fetchone()["total"]
 
         cur.execute(f"""
