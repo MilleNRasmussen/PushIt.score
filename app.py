@@ -3484,6 +3484,8 @@ def get_match_timeline(match_id: int):
     }
 
 
+
+
 @app.get("/admin/clubs")
 def get_admin_clubs(
     authorization: str | None = Header(default=None)
@@ -3495,10 +3497,10 @@ def get_admin_clubs(
 
     try:
         cur.execute("""
-            SELECT DISTINCT
+            SELECT
                 ID AS club_id,
                 ClubName AS club_name
-            FROM CustomerClub
+            FROM Clubs
             WHERE IsActive = TRUE
             ORDER BY ClubName
         """)
@@ -3507,6 +3509,8 @@ def get_admin_clubs(
 
     finally:
         conn.close()
+
+
 
 
 
