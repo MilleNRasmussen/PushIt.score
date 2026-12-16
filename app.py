@@ -3834,12 +3834,19 @@ class PlayerGroupUpdate(BaseModel):
     name: str
 
 
+
 @app.put("/player-groups/{group_id}")
-def update_player_group(group_id: int, data: PlayerGroupUpdate):
+def update_player_group(
+    group_id: int,
+    data: PlayerGroupUpdate,
+    authorization: str | None = Header(default=None)
+):
     conn = get_conn()
     cur = conn.cursor()
 
     try:
+        authorize_group_access(cur, authorization, group_id)
+
         cur.execute("""
             UPDATE PlayerGroups
             SET Name = %s
@@ -3848,22 +3855,25 @@ def update_player_group(group_id: int, data: PlayerGroupUpdate):
             data.name,
             group_id
         ))
-        if cur.rowcount == 0:
-            return {"error": "Group not found"}
+
         conn.commit()
 
-        return {
-            "success": True
-        }
+        return {"success": True}
+
+    except HTTPException:
+        conn.rollback()
+        raise
 
     except Exception as e:
         conn.rollback()
-        return {
-            "error": str(e)
-        }
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
 
     finally:
         conn.close()
+
 
 
 
