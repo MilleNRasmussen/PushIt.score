@@ -3816,19 +3816,31 @@ def create_player_group(
 
 
 
-def authorize_group_access(cur, authorization: str | None, group_id: int):
+
+def authorize_group_access(
+    cur,
+    authorization: str | None,
+    group_id: int
+):
     """
     Kontrollerer adgang til en gruppe.
+
     SUPER_ADMIN har adgang til alle grupper.
     CLUB_ADMIN har kun adgang til grupper i egne organisationer.
+    PlayerGroups.ClubID er et CustomerClub-ID (QR-ID).
     """
 
     user = get_current_user(authorization)
 
     cur.execute("""
-        SELECT ID, ClubID
-        FROM PlayerGroups
-        WHERE ID = %s
+        SELECT
+            pg.ID,
+            pg.ClubID,
+            cc.ClubID AS OrganizationID
+        FROM PlayerGroups pg
+        LEFT JOIN CustomerClub cc
+            ON cc.ID = pg.ClubID
+        WHERE pg.ID = %s
         LIMIT 1
     """, (group_id,))
 
@@ -3840,20 +3852,27 @@ def authorize_group_access(cur, authorization: str | None, group_id: int):
             detail="Group not found"
         )
 
+    # SUPER_ADMIN har adgang til alle grupper.
     if user["global_role"] == "SUPER_ADMIN":
         return user, group
 
-    club_id = group["ClubID"]
-
-    # Globale grupper kan kun administreres af SUPER_ADMIN
-    if club_id is None:
+    # Globale grupper kan kun administreres af SUPER_ADMIN.
+    if group["ClubID"] is None:
         raise HTTPException(
             status_code=403,
             detail="Only SUPER_ADMIN can manage global groups"
         )
 
+    # Organisationen findes ikke.
+    if group["OrganizationID"] is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Group is not linked to an organisation"
+        )
+
+    # Sammenlign organisationens ID med brugerens rettigheder.
     is_club_admin = any(
-        club["club_id"] == club_id
+        club["club_id"] == group["OrganizationID"]
         and club["role"] == "CLUB_ADMIN"
         for club in user["clubs"]
     )
@@ -3865,9 +3884,6 @@ def authorize_group_access(cur, authorization: str | None, group_id: int):
         )
 
     return user, group
-
-
-
 
 
 class PlayerGroupUpdate(BaseModel):
