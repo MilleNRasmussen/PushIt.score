@@ -3980,6 +3980,8 @@ class PlayerGroupMember(BaseModel):
 
 
 
+
+
 @app.get("/users/{user_id}/groups")
 def get_user_groups(
     user_id: int,
@@ -4007,7 +4009,7 @@ def get_user_groups(
 
             return cur.fetchall()
 
-        # Super Admin må se alle brugeres grupper.
+        # SUPER_ADMIN må se alle brugeres grupper.
         if user["global_role"] == "SUPER_ADMIN":
             cur.execute("""
                 SELECT
@@ -4023,7 +4025,7 @@ def get_user_groups(
 
             return cur.fetchall()
 
-        # Club Admin må kun se grupper i egne organisationer.
+        # Find organisationer, hvor brugeren er CLUB_ADMIN.
         admin_club_ids = [
             club["club_id"]
             for club in user["clubs"]
@@ -4038,6 +4040,8 @@ def get_user_groups(
 
         placeholders = ",".join(["%s"] * len(admin_club_ids))
 
+        # PlayerGroups.ClubID er QR-ID.
+        # CustomerClub.ClubID er organisations-ID.
         cur.execute(f"""
             SELECT
                 pg.ID,
@@ -4046,8 +4050,10 @@ def get_user_groups(
             FROM PlayerGroupMembers pgm
             JOIN PlayerGroups pg
                 ON pg.ID = pgm.GroupID
+            JOIN CustomerClub cc
+                ON cc.ID = pg.ClubID
             WHERE pgm.PlayerID = %s
-              AND pg.ClubID IN ({placeholders})
+              AND cc.ClubID IN ({placeholders})
             ORDER BY pg.Name
         """, [user_id] + admin_club_ids)
 
