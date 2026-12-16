@@ -3922,13 +3922,67 @@ class PlayerGroupMember(BaseModel):
     group_id: int
 
 
+
+
 @app.get("/users/{user_id}/groups")
-def get_user_groups(user_id: int):
+def get_user_groups(
+    user_id: int,
+    authorization: str | None = Header(default=None)
+):
+    user = get_current_user(authorization)
+
     conn = get_conn()
     cur = conn.cursor()
 
     try:
-        cur.execute("""
+        # Brugeren må altid se sine egne grupper.
+        if user_id == user["user_id"]:
+            cur.execute("""
+                SELECT
+                    pg.ID,
+                    pg.Name,
+                    pg.ClubID
+                FROM PlayerGroupMembers pgm
+                JOIN PlayerGroups pg
+                    ON pg.ID = pgm.GroupID
+                WHERE pgm.PlayerID = %s
+                ORDER BY pg.Name
+            """, (user_id,))
+
+            return cur.fetchall()
+
+        # Super Admin må se alle brugeres grupper.
+        if user["global_role"] == "SUPER_ADMIN":
+            cur.execute("""
+                SELECT
+                    pg.ID,
+                    pg.Name,
+                    pg.ClubID
+                FROM PlayerGroupMembers pgm
+                JOIN PlayerGroups pg
+                    ON pg.ID = pgm.GroupID
+                WHERE pgm.PlayerID = %s
+                ORDER BY pg.Name
+            """, (user_id,))
+
+            return cur.fetchall()
+
+        # Club Admin må kun se grupper i egne organisationer.
+        admin_club_ids = [
+            club["club_id"]
+            for club in user["clubs"]
+            if club["role"] == "CLUB_ADMIN"
+        ]
+
+        if not admin_club_ids:
+            raise HTTPException(
+                status_code=403,
+                detail="You do not have permission to view this player's groups"
+            )
+
+        placeholders = ",".join(["%s"] * len(admin_club_ids))
+
+        cur.execute(f"""
             SELECT
                 pg.ID,
                 pg.Name,
@@ -3937,54 +3991,69 @@ def get_user_groups(user_id: int):
             JOIN PlayerGroups pg
                 ON pg.ID = pgm.GroupID
             WHERE pgm.PlayerID = %s
+              AND pg.ClubID IN ({placeholders})
             ORDER BY pg.Name
-        """, (user_id,))
+        """, [user_id] + admin_club_ids)
 
         return cur.fetchall()
-
-    except Exception as e:
-        return {
-            "error": str(e)
-        }
 
     finally:
         conn.close()
 
 
 
+
+
+
 @app.post("/users/{user_id}/groups/{group_id}")
-def add_user_to_group(user_id: int, group_id: int):
+def add_user_to_group(
+    user_id: int,
+    group_id: int,
+    authorization: str | None = Header(default=None)
+):
     conn = get_conn()
     cur = conn.cursor()
 
     try:
+        authorize_group_access(cur, authorization, group_id)
+
+        # Kontrollér at spilleren eksisterer
+        cur.execute("""
+            SELECT ID
+            FROM Users
+            WHERE ID = %s
+            LIMIT 1
+        """, (user_id,))
+
+        if not cur.fetchone():
+            raise HTTPException(
+                status_code=404,
+                detail="Player not found"
+            )
+
         cur.execute("""
             INSERT IGNORE INTO PlayerGroupMembers
             (
                 PlayerID,
                 GroupID
             )
-            VALUES
-            (
-                %s,
-                %s
-            )
-        """, (
-            user_id,
-            group_id
-        ))
+            VALUES (%s, %s)
+        """, (user_id, group_id))
 
         conn.commit()
 
-        return {
-            "success": True
-        }
+        return {"success": True}
+
+    except HTTPException:
+        conn.rollback()
+        raise
 
     except Exception as e:
         conn.rollback()
-        return {
-            "error": str(e)
-        }
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
 
     finally:
         conn.close()
