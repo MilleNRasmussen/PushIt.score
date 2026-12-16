@@ -881,11 +881,21 @@ def read_match_livescore(match_id: int):
     status = row["Status"] if row else "Live"
     
     cur.execute("""
-        SELECT mp.PlayerID, mp.PlayerNumber, u.Navn
+        
+        SELECT mp.PlayerID, mp.PlayerNumber, u.Navn,
+        COALESCE(
+        NULLIF(u.AvatarR2CloudFlare, ''),
+        CONCAT('/avatars/', u.ID, '.png')
+        ) AS Avatar,
+        IF(u.ButtonID IS NULL, 0, 1) AS HasFlic
         FROM MatchPlayers mp
         JOIN Users u ON u.ID = mp.PlayerID
         WHERE mp.MatchID = %s
         ORDER BY mp.PlayerNumber
+
+
+
+        
     """, (match_id,))
     players = cur.fetchall()
     
@@ -902,12 +912,31 @@ def read_match_livescore(match_id: int):
             "AwaySet": 0
         }
 
-    if len(players) == 2:
-       home = [players[0]["Navn"]]
-       away = [players[1]["Navn"]]
-    else:
-       home = [p["Navn"] for p in players if p["PlayerNumber"] in (1, 2)]
-       away = [p["Navn"] for p in players if p["PlayerNumber"] in (3, 4)]
+
+
+def format_player(p):
+    return {
+        "id": p["PlayerID"],
+        "name": p["Navn"],
+        "avatar": p["Avatar"],
+        "has_flic": bool(p["HasFlic"])
+    }
+
+if len(players) == 2:
+    home = [format_player(players[0])]
+    away = [format_player(players[1])]
+else:
+    home = [
+        format_player(p)
+        for p in players
+        if p["PlayerNumber"] in (1, 2)
+    ]
+
+    away = [
+        format_player(p)
+        for p in players
+        if p["PlayerNumber"] in (3, 4)
+    ]
 
 
 
