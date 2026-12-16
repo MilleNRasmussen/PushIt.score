@@ -5,6 +5,7 @@ import json
 import asyncio
 import time
 import boto3
+import secrets
 from fastapi import FastAPI, Request, UploadFile, File, Form, Header, HTTPException 
 from typing import List, Optional
 from pydantic import BaseModel
@@ -129,7 +130,8 @@ class MatchCreate(BaseModel):
 class MatchPlayersCheck(BaseModel):
     players: List[int]
 
-
+class OrganizationCreate(BaseModel):
+    club_name: str
 
 
 
@@ -3546,6 +3548,96 @@ def get_match_timeline(match_id: int):
         "goalCount": len(timeline),
         "timeline": timeline
     }
+
+
+
+@app.post("/admin/clubs")
+def create_admin_club(
+    data: OrganizationCreate,
+    authorization: str | None = Header(default=None)
+):
+    require_super_admin(authorization)
+
+    club_name = data.club_name.strip()
+
+    if not club_name:
+        raise HTTPException(
+            status_code=400,
+            detail="Organization name is required"
+        )
+
+    if len(club_name) > 100:
+        raise HTTPException(
+            status_code=400,
+            detail="Organization name cannot exceed 100 characters"
+        )
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        # Opret organisation
+        cur.execute("""
+            INSERT INTO Clubs (ClubName, IsActive)
+            VALUES (%s, 1)
+        """, (club_name,))
+
+        club_id = cur.lastrowid
+
+        # Generer unik PublicToken på 10 tegn
+        alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+        for _ in range(10):
+            public_token = "".join(
+                secrets.choice(alphabet) for _ in range(10)
+            )
+
+            cur.execute("""
+                SELECT ID
+                FROM CustomerClub
+                WHERE PublicToken = %s
+            """, (public_token,))
+
+            if not cur.fetchone():
+                break
+        else:
+            raise Exception("Could not generate unique QR token")
+
+        # Opret organisationens første QR-kode
+        cur.execute("""
+            INSERT INTO CustomerClub (
+                ClubID,
+                ClubName,
+                PublicToken,
+                DefaultMatchTypeID,
+                IsActive
+            )
+            VALUES (%s, %s, %s, NULL, 1)
+        """, (
+            club_id,
+            club_name,
+            public_token
+        ))
+
+        qr_id = cur.lastrowid
+
+        conn.commit()
+
+        return {
+            "success": True,
+            "club_id": club_id,
+            "club_name": club_name,
+            "qr_id": qr_id,
+            "public_token": public_token
+        }
+
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+
+    finally:
+        conn.close()
+
 
 
 
