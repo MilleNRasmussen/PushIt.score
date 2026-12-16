@@ -581,44 +581,74 @@ async def create_user(
 
 # ---------- UPDATE USER ----------
 
+
+
+# ---------- UPDATE USER (SUPER_ADMIN ONLY) ----------
+
 @app.put("/users/{user_id}")
-async def update_user(user_id: int, data: UserUpdate):
+async def update_user(
+    user_id: int,
+    data: UserUpdate,
+    authorization: str | None = Header(default=None)
+):
+    require_super_admin(authorization)
 
     conn = get_conn()
     cur = conn.cursor()
 
     try:
+        cur.execute("""
+            SELECT ID
+            FROM Users
+            WHERE ID = %s
+            LIMIT 1
+        """, (user_id,))
+
+        if not cur.fetchone():
+            raise HTTPException(
+                status_code=404,
+                detail="User not found"
+            )
 
         if data.name is not None:
-            cur.execute(
-                "UPDATE Users SET Navn=%s WHERE ID=%s",
-                (data.name, user_id)
-            )
+            cur.execute("""
+                UPDATE Users
+                SET Navn = %s
+                WHERE ID = %s
+            """, (data.name, user_id))
 
         if data.has_flic == 0:
-            cur.execute(
-                "UPDATE Users SET ButtonID=NULL WHERE ID=%s",
-                (user_id,)
-            )
+            cur.execute("""
+                UPDATE Users
+                SET ButtonID = NULL
+                WHERE ID = %s
+            """, (user_id,))
 
         if data.button_id:
-            cur.execute(
-                "UPDATE Users SET ButtonID=%s WHERE ID=%s",
-                (data.button_id, user_id)
-            )
+            cur.execute("""
+                UPDATE Users
+                SET ButtonID = %s
+                WHERE ID = %s
+            """, (data.button_id, user_id))
 
         conn.commit()
 
         return {"status": "ok"}
 
-    except Exception as e:
-
+    except HTTPException:
         conn.rollback()
-        return {"error": str(e)}
+        raise
+
+    except Exception:
+        conn.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Kunne ikke opdatere bruger"
+        )
 
     finally:
-
         conn.close()
+
 
 
 # ---------- CHECK UNFINISHED MATCHES ----------
