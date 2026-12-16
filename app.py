@@ -1120,15 +1120,18 @@ def read_match_livescore(match_id: int):
 def check_button(cur, button_id):
     # Spiller?
     cur.execute("""
-        SELECT Navn
+        SELECT ID, Navn
         FROM Users
         WHERE ButtonID=%s
         LIMIT 1
     """, (button_id,))
+
     row = cur.fetchone()
+
     if row:
         return {
             "type": "player",
+            "player_id": row["ID"],
             "name": row["Navn"]
         }
 
@@ -1139,7 +1142,9 @@ def check_button(cur, button_id):
         WHERE ButtonID=%s
         LIMIT 1
     """, (button_id,))
+
     row = cur.fetchone()
+
     if row:
         return {
             "type": "corporate",
@@ -1148,9 +1153,6 @@ def check_button(cur, button_id):
         }
 
     return {"type": "unknown"}
-
-
-
 
 
 
