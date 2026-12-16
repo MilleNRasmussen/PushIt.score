@@ -3877,35 +3877,43 @@ def update_player_group(
 
 
 
+
+
 @app.delete("/player-groups/{group_id}")
-def delete_player_group(group_id: int):
+def delete_player_group(
+    group_id: int,
+    authorization: str | None = Header(default=None)
+):
     conn = get_conn()
     cur = conn.cursor()
 
     try:
+        authorize_group_access(cur, authorization, group_id)
+
         cur.execute("""
-            DELETE
-            FROM PlayerGroups
+            DELETE FROM PlayerGroups
             WHERE ID = %s
         """, (group_id,))
 
-        if cur.rowcount == 0:
-            return {"error": "Group not found"}
-        
         conn.commit()
 
-        return {
-            "success": True
-        }
+        return {"success": True}
+
+    except HTTPException:
+        conn.rollback()
+        raise
 
     except Exception as e:
         conn.rollback()
-        return {
-            "error": str(e)
-        }
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
 
     finally:
         conn.close()
+
+
 
 
 
