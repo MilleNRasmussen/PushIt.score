@@ -914,30 +914,29 @@ def read_match_livescore(match_id: int):
 
 
 
-def format_player(p):
-    return {
-        "id": p["PlayerID"],
-        "name": p["Navn"],
-        "avatar": p["Avatar"],
-        "has_flic": bool(p["HasFlic"])
-    }
+    def format_player(p):
+        return {
+            "id": p["PlayerID"],
+            "name": p["Navn"],
+            "avatar": p["Avatar"],
+            "has_flic": bool(p["HasFlic"])
+        }
 
-if len(players) == 2:
-    home = [format_player(players[0])]
-    away = [format_player(players[1])]
-else:
-    home = [
-        format_player(p)
-        for p in players
-        if p["PlayerNumber"] in (1, 2)
-    ]
+    if len(players) == 2:
+        home = [format_player(players[0])]
+        away = [format_player(players[1])]
+    else:
+        home = [
+            format_player(p)
+            for p in players
+            if p["PlayerNumber"] in (1, 2)
+        ]
 
-    away = [
-        format_player(p)
-        for p in players
-        if p["PlayerNumber"] in (3, 4)
-    ]
-
+        away = [
+            format_player(p)
+            for p in players
+            if p["PlayerNumber"] in (3, 4)
+        ]
 
 
 
@@ -1108,7 +1107,7 @@ else:
         "awayPlayers": away,
         "setDefault": set_default,
         "currentServerMatchPlayerID":
-            current_server_match_player_id
+        current_server_match_player_id
         
     }
 
