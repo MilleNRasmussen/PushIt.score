@@ -3773,6 +3773,63 @@ def create_player_group(
         conn.close()
 
 
+
+
+
+def authorize_group_access(cur, authorization: str | None, group_id: int):
+    """
+    Kontrollerer adgang til en gruppe.
+    SUPER_ADMIN har adgang til alle grupper.
+    CLUB_ADMIN har kun adgang til grupper i egne organisationer.
+    """
+
+    user = get_current_user(authorization)
+
+    cur.execute("""
+        SELECT ID, ClubID
+        FROM PlayerGroups
+        WHERE ID = %s
+        LIMIT 1
+    """, (group_id,))
+
+    group = cur.fetchone()
+
+    if not group:
+        raise HTTPException(
+            status_code=404,
+            detail="Group not found"
+        )
+
+    if user["global_role"] == "SUPER_ADMIN":
+        return user, group
+
+    club_id = group["ClubID"]
+
+    # Globale grupper kan kun administreres af SUPER_ADMIN
+    if club_id is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Only SUPER_ADMIN can manage global groups"
+        )
+
+    is_club_admin = any(
+        club["club_id"] == club_id
+        and club["role"] == "CLUB_ADMIN"
+        for club in user["clubs"]
+    )
+
+    if not is_club_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="You do not have administrator access to this group"
+        )
+
+    return user, group
+
+
+
+
+
 class PlayerGroupUpdate(BaseModel):
     name: str
 
