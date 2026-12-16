@@ -3605,8 +3605,10 @@ def get_admin_dashboard(
                       AND IsActive = 1
                 """, tuple(admin_club_ids))
 
-        qr_club_ids = [c["ID"] for c in cur.fetchall()]
-        tokens = [c["PublicToken"] for c in cur.fetchall()] if False else []
+        qr_clubs = cur.fetchall()
+
+        qr_club_ids = [c["ID"] for c in qr_clubs]
+        tokens = [c["PublicToken"] for c in qr_clubs]
 
         # Hent QR-posterne igen, så både ID'er og tokens kommer fra samme resultat.
         # (Resultatet ovenfor er allerede hentet; derfor bruges listerne nedenfor.)
@@ -3618,14 +3620,7 @@ def get_admin_dashboard(
                 "corporate_buttons": 0
             }
 
-        # Hent tokens for de fundne QR-ID'er
-        placeholders = ",".join(["%s"] * len(qr_club_ids))
-        cur.execute(f"""
-            SELECT PublicToken
-            FROM CustomerClub
-            WHERE ID IN ({placeholders})
-        """, tuple(qr_club_ids))
-        tokens = [c["PublicToken"] for c in cur.fetchall()]
+        
 
         qr_placeholders = ",".join(["%s"] * len(qr_club_ids))
         token_placeholders = ",".join(["%s"] * len(tokens))
