@@ -4059,37 +4059,44 @@ def add_user_to_group(
         conn.close()
 
 
-
 @app.delete("/users/{user_id}/groups/{group_id}")
-def remove_user_from_group(user_id: int, group_id: int):
+def remove_user_from_group(
+    user_id: int,
+    group_id: int,
+    authorization: str | None = Header(default=None)
+):
     conn = get_conn()
     cur = conn.cursor()
 
     try:
+        authorize_group_access(cur, authorization, group_id)
+
         cur.execute("""
-            DELETE
-            FROM PlayerGroupMembers
+            DELETE FROM PlayerGroupMembers
             WHERE PlayerID = %s
-            AND GroupID = %s
-        """, (
-            user_id,
-            group_id
-        ))
+              AND GroupID = %s
+        """, (user_id, group_id))
 
         conn.commit()
 
-        return {
-            "success": True
-        }
+        return {"success": True}
+
+    except HTTPException:
+        conn.rollback()
+        raise
 
     except Exception as e:
         conn.rollback()
-        return {
-            "error": str(e)
-        }
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
 
     finally:
         conn.close()
+
+
+
 
 
 
