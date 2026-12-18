@@ -52,7 +52,8 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "https://pushit.games",
-        "https://www.pushit.games"
+        "https://www.pushit.games",
+        "http://localhost:3000"
     ],
     allow_credentials=True,
     allow_methods=["*"],
