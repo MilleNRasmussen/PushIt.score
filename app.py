@@ -1201,6 +1201,77 @@ def debug_padel_server_history(cur, match_id, players, starting_server_id):
 
 
 
+
+
+
+@app.get("/debug/server-history/{match_id}")
+def debug_server_history(match_id: int):
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        # Hent kampens startserver
+        cur.execute("""
+            SELECT StartingServerMatchPlayerID
+            FROM MatchHeader
+            WHERE ID = %s
+            LIMIT 1
+        """, (match_id,))
+
+        match = cur.fetchone()
+
+        if not match:
+            return {"error": "Kampen findes ikke"}
+
+        starting_server_id = match["StartingServerMatchPlayerID"]
+
+        # Hent kampens spillere
+        cur.execute("""
+            SELECT PlayerID, PlayerNumber
+            FROM MatchPlayers
+            WHERE MatchID = %s
+            ORDER BY PlayerNumber
+        """, (match_id,))
+
+        players = cur.fetchall()
+
+        # Beregn server for hvert historisk point
+        result = debug_padel_server_history(
+            cur,
+            match_id,
+            players,
+            starting_server_id
+        )
+
+        return {
+            "match_id": match_id,
+            "starting_server_id": starting_server_id,
+            "point_count": len(result),
+            "server_history": result
+        }
+
+    finally:
+        cur.close()
+        conn.close()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 def get_current_server(cur, match_id, score, players):
     """
     Fælles indgang til servermotoren.
