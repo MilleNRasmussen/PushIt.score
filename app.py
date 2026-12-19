@@ -1294,6 +1294,215 @@ def debug_server_history(match_id: int):
 
 
 
+@app.get("/api/server-stats/{match_id}")
+def get_server_stats(match_id: int):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        # Hent kampens startserver
+        cur.execute("""
+            SELECT StartingServerMatchPlayerID, Status
+            FROM MatchHeader
+            WHERE ID = %s
+            LIMIT 1
+        """, (match_id,))
+
+        match = cur.fetchone()
+
+        if not match:
+            return {"error": "Kampen findes ikke"}
+
+        starting_server_id = match["StartingServerMatchPlayerID"]
+
+        if not starting_server_id:
+            return {"error": "Kampen har ingen registreret startserver"}
+
+        # Hent kampens spillere
+        cur.execute("""
+            SELECT
+                PlayerID,
+                PlayerNumber
+            FROM MatchPlayers
+            WHERE MatchID = %s
+            ORDER BY PlayerNumber
+        """, (match_id,))
+
+        players = cur.fetchall()
+
+        # Beregn serverhistorik med den eksisterende servermotor
+        server_history = debug_padel_server_history(
+            cur,
+            match_id,
+            players,
+            starting_server_id
+        )
+
+        # Hent den tilhørende pointhistorik
+        cur.execute("""
+            SELECT
+                ID,
+                HomeGame,
+                AwayGame,
+                HomeSet,
+                AwaySet,
+                ClosedRow
+            FROM MatchDetailPoint
+            WHERE MatchHeaderID = %s
+              AND Deleted = 0
+            ORDER BY ID
+        """, (match_id,))
+
+        history = cur.fetchall()
+
+        # Initialiser statistik for hver spiller
+        player_stats = {}
+
+        for player in players:
+            player_id = int(player["PlayerID"])
+
+            player_stats[player_id] = {
+                "PlayerID": player_id,
+                "PlayerNumber": int(player["PlayerNumber"]),
+                "Team": (
+                    "home"
+                    if int(player["PlayerNumber"]) <= 2
+                    else "away"
+                ),
+                "ServeGames": 0,
+                "WonServeGames": 0,
+                "LostServeGames": 0,
+                "ServeHoldPct": None
+            }
+
+        # Gennemgå historikken
+        for i in range(1, min(len(history), len(server_history))):
+
+            row = history[i]
+            previous = history[i - 1]
+
+            # Kun afsluttede games
+            if int(row["ClosedRow"] or 0) != 1:
+                continue
+
+            previous_games = (
+                int(previous["HomeGame"] or 0)
+                + int(previous["AwayGame"] or 0)
+            )
+
+            current_games = (
+                int(row["HomeGame"] or 0)
+                + int(row["AwayGame"] or 0)
+            )
+
+            previous_home_set = int(previous["HomeSet"] or 0)
+            previous_away_set = int(previous["AwaySet"] or 0)
+
+            current_home_set = int(row["HomeSet"] or 0)
+            current_away_set = int(row["AwaySet"] or 0)
+
+            # Find ud af om et game faktisk blev afsluttet
+            same_set = (
+                previous_home_set == current_home_set
+                and previous_away_set == current_away_set
+            )
+
+            if same_set:
+                if current_games != previous_games + 1:
+                    continue
+
+                home_won = (
+                    int(row["HomeGame"] or 0)
+                    > int(previous["HomeGame"] or 0)
+                )
+
+            else:
+                if current_games != 0:
+                    continue
+
+                home_won = current_home_set > previous_home_set
+
+            # Serveren findes i den eksisterende serverhistorik
+            server_id = int(
+                server_history[i - 1]["ServerPlayerID"]
+            )
+
+            if server_id not in player_stats:
+                continue
+
+            stats = player_stats[server_id]
+
+            stats["ServeGames"] += 1
+
+            server_team = stats["Team"]
+
+            if (
+                (server_team == "home" and home_won)
+                or
+                (server_team == "away" and not home_won)
+            ):
+                stats["WonServeGames"] += 1
+            else:
+                stats["LostServeGames"] += 1
+
+        # Beregn Serve Hold %
+        for stats in player_stats.values():
+
+            if stats["ServeGames"] > 0:
+                stats["ServeHoldPct"] = round(
+                    stats["WonServeGames"]
+                    / stats["ServeGames"] * 100,
+                    1
+                )
+
+        # Samlet statistik for hjemme- og udehold
+        home_stats = {
+            "ServeGames": 0,
+            "WonServeGames": 0,
+            "LostServeGames": 0
+        }
+
+        away_stats = {
+            "ServeGames": 0,
+            "WonServeGames": 0,
+            "LostServeGames": 0
+        }
+
+        for stats in player_stats.values():
+
+            target = (
+                home_stats
+                if stats["Team"] == "home"
+                else away_stats
+            )
+
+            target["ServeGames"] += stats["ServeGames"]
+            target["WonServeGames"] += stats["WonServeGames"]
+            target["LostServeGames"] += stats["LostServeGames"]
+
+        for team_stats in (home_stats, away_stats):
+
+            if team_stats["ServeGames"] > 0:
+                team_stats["ServeHoldPct"] = round(
+                    team_stats["WonServeGames"]
+                    / team_stats["ServeGames"] * 100,
+                    1
+                )
+            else:
+                team_stats["ServeHoldPct"] = None
+
+        return {
+            "match_id": match_id,
+            "status": match["Status"],
+            "players": list(player_stats.values()),
+            "home": home_stats,
+            "away": away_stats
+        }
+
+    finally:
+        cur.close()
+        conn.close()
+
 
 
 
