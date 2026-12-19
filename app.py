@@ -848,248 +848,384 @@ async def create_match(data: MatchCreate):
         conn.close()
 
 # ---------- LIVESCORE ----------
-@app.get("/MatchLivescore/{match_id}")
-def read_match_livescore(match_id: int):
-    conn = get_conn()
-    cur = conn.cursor()
+
+
+
+
+
+
+
+def calculate_padel_server(cur, match_id, score, players, starting_server_id):
+    """
+    Beregner næste server i padel ud fra hele kampens historik.
+    Håndterer både 1v1 og 2v2.
+    """
+
+    if not starting_server_id or not players:
+        return None
+
+    starting_server_id = int(starting_server_id)
+
+    # Hent hele kampens point-historik
     cur.execute("""
         SELECT
-            mh.ID as MatchHeaderID,
-            mh.StartingServerMatchPlayerID,
-            COALESCE(msa.HomeTeamPoint, 0) as HomeTeamPoint,
-            COALESCE(msa.HomeGame, 0) as HomeGame,
-            COALESCE(msa.HomeSet, 0) as HomeSet,
-            COALESCE(msa.AwayTeamPoint, 0) as AwayTeamPoint,
-            COALESCE(msa.AwayGame, 0) as AwayGame,
-            COALESCE(msa.AwaySet, 0) as AwaySet,
-            mt.SetDefault,
-            mt.name
-        FROM MatchHeader mh
-        JOIN MatchType mt ON mt.ID = mh.MatchTypeID
-        LEFT JOIN MatchesScoreActual msa ON mh.ID = msa.MatchHeaderID
-        WHERE mh.ID = %s
-        LIMIT 1
+            ID,
+            HomeTeamPoint,
+            AwayTeamPoint,
+            HomeGame,
+            AwayGame,
+            HomeSet,
+            AwaySet,
+            ClosedRow
+        FROM MatchDetailPoint
+        WHERE MatchHeaderID = %s
+          AND Deleted = 0
+        ORDER BY ID
     """, (match_id,))
-    score = cur.fetchone()
 
-    set_default = score["SetDefault"] if score and "SetDefault" in score else 3
-    # HENT MATCH STATUS
+    history = cur.fetchall()
+
+    # Tæl afsluttede almindelige games.
+    # En game-afslutning tælles kun, når:
+    # - ClosedRow = 1
+    # - setscoren er uændret fra forrige række
+    # - samlet antal games er steget med 1
+    completed_games = 0
+    previous_row = None
+
+    for row in history:
+        if previous_row is not None:
+            same_set = (
+                int(row["HomeSet"] or 0) == int(previous_row["HomeSet"] or 0)
+                and
+                int(row["AwaySet"] or 0) == int(previous_row["AwaySet"] or 0)
+            )
+
+            previous_games = (
+                int(previous_row["HomeGame"] or 0)
+                + int(previous_row["AwayGame"] or 0)
+            )
+
+            current_games = (
+                int(row["HomeGame"] or 0)
+                + int(row["AwayGame"] or 0)
+            )
+
+            if (
+                int(row["ClosedRow"] or 0) == 1
+                and same_set
+                and current_games == previous_games + 1
+            ):
+                completed_games += 1
+
+        previous_row = row
+
+    # Find startserverens position i spillerne
+    start_player = next(
+        (
+            p for p in players
+            if int(p["PlayerID"]) == starting_server_id
+        ),
+        None
+    )
+
+    if start_player is None:
+        return None
+
+    # Aktuel score
+    home_game = int(score.get("HomeGame") or 0)
+    away_game = int(score.get("AwayGame") or 0)
+
+    home_points = int(score.get("HomeTeamPoint") or 0)
+    away_points = int(score.get("AwayTeamPoint") or 0)
+
+    # -------------------------------------------------
+    # 1v1
+    # -------------------------------------------------
+    if len(players) == 2:
+
+        ordered_players = [
+            int(p["PlayerID"])
+            for p in sorted(players, key=lambda p: int(p["PlayerNumber"]))
+        ]
+
+        start_index = ordered_players.index(starting_server_id)
+
+        # Tie-break ved 6-6
+        if home_game == 6 and away_game == 6:
+
+            tb_start_index = (
+                start_index + completed_games
+            ) % 2
+
+            total_tb_points = home_points + away_points
+
+            if total_tb_points == 0:
+                server_offset = 0
+            else:
+                server_offset = 1 + (total_tb_points - 1) // 2
+
+            server_index = (
+                tb_start_index + server_offset
+            ) % 2
+
+        else:
+            server_index = (
+                start_index + completed_games
+            ) % 2
+
+        return ordered_players[server_index]
+
+    # -------------------------------------------------
+    # 2v2
+    # -------------------------------------------------
+    if len(players) == 4:
+
+        player_by_number = {
+            int(p["PlayerNumber"]): int(p["PlayerID"])
+            for p in players
+        }
+
+        start_number = int(start_player["PlayerNumber"])
+
+        if start_number in (1, 2):
+            teammate = 2 if start_number == 1 else 1
+            opponent_1 = 3
+            opponent_2 = 4
+        else:
+            teammate = 4 if start_number == 3 else 3
+            opponent_1 = 1
+            opponent_2 = 2
+
+        server_order = [
+            player_by_number[start_number],
+            player_by_number[opponent_1],
+            player_by_number[teammate],
+            player_by_number[opponent_2]
+        ]
+
+        # Tie-break ved 6-6
+        if home_game == 6 and away_game == 6:
+
+            tb_start_index = completed_games % 4
+            total_tb_points = home_points + away_points
+
+            if total_tb_points == 0:
+                server_offset = 0
+            else:
+                server_offset = 1 + (total_tb_points - 1) // 2
+
+            server_index = (
+                tb_start_index + server_offset
+            ) % 4
+
+        else:
+            server_index = completed_games % 4
+
+        return server_order[server_index]
+
+    return None
+
+
+def get_current_server(cur, match_id, score, players):
+    """
+    Fælles indgang til servermotoren.
+    Sportsregler vælges ud fra kampens MatchTypeID.
+    """
+
     cur.execute("""
-        SELECT Status
+        SELECT
+            MatchTypeID,
+            StartingServerMatchPlayerID
         FROM MatchHeader
         WHERE ID = %s
         LIMIT 1
     """, (match_id,))
-    row = cur.fetchone()
-    status = row["Status"] if row else "Live"
-    
-    cur.execute("""
-        
-        SELECT mp.PlayerID, mp.PlayerNumber, u.Navn,
-        COALESCE(
-        NULLIF(u.AvatarR2CloudFlare, ''),
-        CONCAT('/avatars/', u.ID, '.png')
-        ) AS Avatar,
-        IF(u.ButtonID IS NULL, 0, 1) AS HasFlic
-        FROM MatchPlayers mp
-        JOIN Users u ON u.ID = mp.PlayerID
-        WHERE mp.MatchID = %s
-        ORDER BY mp.PlayerNumber
 
+    match_info = cur.fetchone()
 
+    if not match_info:
+        return None
 
-        
-    """, (match_id,))
-    players = cur.fetchall()
-    
-    conn.close()
-    
-    if not score:
-        score = {
-            "MatchHeaderID": match_id,
-            "HomeTeamPoint": 0,
-            "HomeGame": 0,
-            "HomeSet": 0,
-            "AwayTeamPoint": 0,
-            "AwayGame": 0,
-            "AwaySet": 0
-        }
+    match_type_id = int(match_info["MatchTypeID"])
+    starting_server_id = match_info["StartingServerMatchPlayerID"]
 
+    if starting_server_id is None:
+        return None
 
+    # MatchTypeID 6 er bordtennis.
+    # Bordtennis får sin egen beregner i næste trin.
+    if match_type_id == 6:
+        return None
 
-    def format_player(p):
-        return {
-            "id": p["PlayerID"],
-            "name": p["Navn"],
-            "avatar": p["Avatar"],
-            "has_flic": bool(p["HasFlic"])
-        }
-
-    if len(players) == 2:
-        home = [format_player(players[0])]
-        away = [format_player(players[1])]
-    else:
-        home = [
-            format_player(p)
-            for p in players
-            if p["PlayerNumber"] in (1, 2)
-        ]
-
-        away = [
-            format_player(p)
-            for p in players
-            if p["PlayerNumber"] in (3, 4)
-        ]
-
-
-
-
-
-
-
-
-
-    # =====================================================
-    # FIND CURRENT SERVER
-    # =====================================================
-    current_server_match_player_id = None
-
-    starting_server_id = score.get(
-        "StartingServerMatchPlayerID"
+    return calculate_padel_server(
+        cur,
+        match_id,
+        score,
+        players,
+        starting_server_id
     )
 
-    if starting_server_id is not None and players:
 
-        # Sammenlign ID'er med samme datatype
-        starting_server_id = int(starting_server_id)
 
-        total_games = (
-            int(score.get("HomeGame") or 0)
-            + int(score.get("AwayGame") or 0)
+
+
+
+
+
+
+
+
+
+
+
+
+
+@app.get("/MatchLivescore/{match_id}")
+def read_match_livescore(match_id: int):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        # =====================================================
+        # HENT SCORE OG MATCH TYPE
+        # =====================================================
+        cur.execute("""
+            SELECT
+                mh.ID AS MatchHeaderID,
+                mh.StartingServerMatchPlayerID,
+                COALESCE(msa.HomeTeamPoint, 0) AS HomeTeamPoint,
+                COALESCE(msa.HomeGame, 0) AS HomeGame,
+                COALESCE(msa.HomeSet, 0) AS HomeSet,
+                COALESCE(msa.AwayTeamPoint, 0) AS AwayTeamPoint,
+                COALESCE(msa.AwayGame, 0) AS AwayGame,
+                COALESCE(msa.AwaySet, 0) AS AwaySet,
+                mt.SetDefault,
+                mt.name
+            FROM MatchHeader mh
+            JOIN MatchType mt
+                ON mt.ID = mh.MatchTypeID
+            LEFT JOIN MatchesScoreActual msa
+                ON mh.ID = msa.MatchHeaderID
+            WHERE mh.ID = %s
+            LIMIT 1
+        """, (match_id,))
+
+        score = cur.fetchone()
+
+        set_default = (
+            score["SetDefault"]
+            if score and "SetDefault" in score
+            else 3
         )
 
-        home_game = int(score.get("HomeGame") or 0)
-        away_game = int(score.get("AwayGame") or 0)
+        # =====================================================
+        # HENT MATCH STATUS
+        # =====================================================
+        cur.execute("""
+            SELECT Status
+            FROM MatchHeader
+            WHERE ID = %s
+            LIMIT 1
+        """, (match_id,))
 
-        # =================================================
-        # 1v1
-        # =================================================
-        if len(players) == 2:
+        row = cur.fetchone()
+        status = row["Status"] if row else "Live"
 
-            ordered_players = [
-                int(p["PlayerID"])
-                for p in players
-            ]
+        # =====================================================
+        # HENT SPILLERE
+        # =====================================================
+        cur.execute("""
+            SELECT
+                mp.PlayerID,
+                mp.PlayerNumber,
+                u.Navn,
+                COALESCE(
+                    NULLIF(u.AvatarR2CloudFlare, ''),
+                    CONCAT('/avatars/', u.ID, '.png')
+                ) AS Avatar,
+                IF(u.ButtonID IS NULL, 0, 1) AS HasFlic
+            FROM MatchPlayers mp
+            JOIN Users u
+                ON u.ID = mp.PlayerID
+            WHERE mp.MatchID = %s
+            ORDER BY mp.PlayerNumber
+        """, (match_id,))
 
-            if starting_server_id in ordered_players:
+        players = cur.fetchall()
 
-                start_index = ordered_players.index(
-                    starting_server_id
-                )
-
-                # TIE-BREAK: 6-6 I GAMES
-                if home_game == 6 and away_game == 6:
-
-                    total_tb_points = (
-                        int(score.get("HomeTeamPoint") or 0)
-                        + int(score.get("AwayTeamPoint") or 0)
-                    )
-
-                    if total_tb_points == 0:
-                        current_index = start_index
-                    else:
-                        server_changes = (
-                            1 + (total_tb_points - 1) // 2
-                        )
-                        current_index = (
-                            start_index + server_changes
-                        ) % 2
-
-                # ALMINDELIGE GAMES
-                else:
-                    current_index = (
-                        start_index + total_games
-                    ) % 2
-
-                current_server_match_player_id = (
-                    ordered_players[current_index]
-                )
-
-        # =================================================
-        # 2v2
-        # =================================================
-        elif len(players) == 4:
-
-            player_by_number = {
-                int(p["PlayerNumber"]): int(p["PlayerID"])
-                for p in players
+        # =====================================================
+        # FALLBACK HVIS SCORE MANGLER
+        # =====================================================
+        if not score:
+            score = {
+                "MatchHeaderID": match_id,
+                "HomeTeamPoint": 0,
+                "HomeGame": 0,
+                "HomeSet": 0,
+                "AwayTeamPoint": 0,
+                "AwayGame": 0,
+                "AwaySet": 0
             }
 
-            start_number = next(
-                (
-                    int(p["PlayerNumber"])
-                    for p in players
-                    if int(p["PlayerID"]) == starting_server_id
-                ),
-                None
-            )
+        # =====================================================
+        # FORMAT SPILLERE
+        # =====================================================
+        def format_player(p):
+            return {
+                "id": p["PlayerID"],
+                "name": p["Navn"],
+                "avatar": p["Avatar"],
+                "has_flic": bool(p["HasFlic"])
+            }
 
-            if start_number is not None:
+        if len(players) == 2:
+            home = [format_player(players[0])]
+            away = [format_player(players[1])]
 
-                # Holdenes faste serverrækkefølge
-                if start_number in (1, 2):
+        else:
+            home = [
+                format_player(p)
+                for p in players
+                if p["PlayerNumber"] in (1, 2)
+            ]
 
-                    teammate = (
-                        2 if start_number == 1 else 1
-                    )
-                    opponent_1 = 3
-                    opponent_2 = 4
+            away = [
+                format_player(p)
+                for p in players
+                if p["PlayerNumber"] in (3, 4)
+            ]
 
-                else:
+        # =====================================================
+        # FIND AKTUEL SERVER
+        # =====================================================
+        # Bruger hele kampens historik via den fælles servermotor.
+        # For padel beregnes serveren ud fra afsluttede games
+        # og tie-break-point.
+        current_server_match_player_id = get_current_server(
+            cur,
+            match_id,
+            score,
+            players
+        )
 
-                    teammate = (
-                        4 if start_number == 3 else 3
-                    )
-                    opponent_1 = 1
-                    opponent_2 = 2
+        # =====================================================
+        # RESPONSE
+        # =====================================================
+        return {
+            "score": score,
+            "status": status,
+            "homePlayers": home,
+            "awayPlayers": away,
+            "setDefault": set_default,
+            "currentServerMatchPlayerID":
+                current_server_match_player_id
+        }
 
-                server_order = [
-                    player_by_number[start_number],
-                    player_by_number[opponent_1],
-                    player_by_number[teammate],
-                    player_by_number[opponent_2]
-                ]
-
-                # TIE-BREAK: 6-6 I GAMES
-                if home_game == 6 and away_game == 6:
-
-                    total_tb_points = (
-                        int(score.get("HomeTeamPoint") or 0)
-                        + int(score.get("AwayTeamPoint") or 0)
-                    )
-
-                    if total_tb_points == 0:
-                        server_index = 0
-                    else:
-                        server_index = (
-                            1 + (total_tb_points - 1) // 2
-                        ) % 4
-
-                    current_server_match_player_id = (
-                        server_order[
-                            (start_number * 0 + server_index)
-                        ]
-                    )
-
-                # ALMINDELIGE GAMES
-                else:
-
-                    current_server_match_player_id = (
-                        server_order[total_games % 4]
-                    )
-
-
-    if conn.open:
+    finally:
+        # Forbindelsen skal holdes åben, indtil servermotoren
+        # har hentet og behandlet hele kampens historik.
+        cur.close()
         conn.close()
 
 
@@ -1098,22 +1234,23 @@ def read_match_livescore(match_id: int):
 
 
 
-    # =====================================================
-    # RESPONSE
-    # =====================================================
+
+
+
+
+
+
+
+
+
 
     
-    return {
-        "score": score,
-        "status": status,
-        "homePlayers": home,
-        "awayPlayers": away,
-        "setDefault": set_default,
-        "currentServerMatchPlayerID":
-        current_server_match_player_id
-        
-    }
 
+
+
+
+
+  
 
 
 # =====================================================
