@@ -1386,8 +1386,8 @@ def read_match_livescore(match_id: int):
 
 
 # MIDlERTIDIG SERVERTEST FOR KAMP 624
-            if int(match_id) == 624:
-                debug_result = debug_padel_server_history(
+        if int(match_id) == 624:
+            debug_result = debug_padel_server_history(
                 cur,
                 match_id,
                 players,
@@ -1398,14 +1398,7 @@ def read_match_livescore(match_id: int):
             for item in debug_result:
                 print(item)
 
-            return {
-                "score": score,
-                "status": status,
-                "homePlayers": home,
-                "awayPlayers": away,
-                "setDefault": set_default,
-                "currentServerMatchPlayerID": current_server_match_player_id
-            }
+            
 
         # =====================================================
         # RESPONSE
