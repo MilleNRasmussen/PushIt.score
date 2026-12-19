@@ -1424,7 +1424,7 @@ def get_server_stats(match_id: int):
 
             # Serveren findes i den eksisterende serverhistorik
             server_id = int(
-                server_history[i - 1]["ServerPlayerID"]
+                server_history[i]["ServerPlayerID"]
             )
 
             if server_id not in player_stats:
