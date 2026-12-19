@@ -1194,12 +1194,29 @@ def debug_padel_server_history(cur, match_id, players, starting_server_id):
 
             current_games = home_game + away_game
 
+            
+
+            
+
             if (
                 int(row["ClosedRow"] or 0) == 1
-                and same_set
-                and current_games == previous_games + 1
+                and (
+                    (
+                        same_set
+                        and current_games == previous_games + 1
+                    )
+                    or (
+                        not same_set
+                        and current_games == 0
+                        and previous_games > 0
+                    )
+                )
             ):
                 completed_games += 1
+
+
+
+        
 
         previous_row = row
 
