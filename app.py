@@ -1027,6 +1027,180 @@ def calculate_padel_server(cur, match_id, score, players, starting_server_id):
     return None
 
 
+
+
+
+def debug_padel_server_history(cur, match_id, players, starting_server_id):
+    """
+    Debug: Viser beregnet server for hvert historisk point.
+    Sammenlignes med SQL-reference for kamp 624.
+    """
+
+    if not starting_server_id or not players:
+        return []
+
+    starting_server_id = int(starting_server_id)
+
+    cur.execute("""
+        SELECT
+            ID,
+            HomeTeamPoint,
+            AwayTeamPoint,
+            HomeGame,
+            AwayGame,
+            HomeSet,
+            AwaySet,
+            ClosedRow
+        FROM MatchDetailPoint
+        WHERE MatchHeaderID = %s
+          AND Deleted = 0
+        ORDER BY ID
+    """, (match_id,))
+
+    history = cur.fetchall()
+
+    start_player = next(
+        (
+            p for p in players
+            if int(p["PlayerID"]) == starting_server_id
+        ),
+        None
+    )
+
+    if start_player is None:
+        return []
+
+    player_by_number = {
+        int(p["PlayerNumber"]): int(p["PlayerID"])
+        for p in players
+    }
+
+    result = []
+    completed_games = 0
+    previous_row = None
+
+    # Serverrækkefølge
+    if len(players) == 4:
+        start_number = int(start_player["PlayerNumber"])
+
+        if start_number in (1, 2):
+            teammate = 2 if start_number == 1 else 1
+            opponent_1 = 3
+            opponent_2 = 4
+        else:
+            teammate = 4 if start_number == 3 else 3
+            opponent_1 = 1
+            opponent_2 = 2
+
+        server_order = [
+            player_by_number[start_number],
+            player_by_number[opponent_1],
+            player_by_number[teammate],
+            player_by_number[opponent_2]
+        ]
+
+    elif len(players) == 2:
+        server_order = [
+            int(p["PlayerID"])
+            for p in sorted(
+                players,
+                key=lambda p: int(p["PlayerNumber"])
+            )
+        ]
+
+    else:
+        return []
+
+    player_count = len(server_order)
+
+    for row in history:
+
+        home_game = int(row["HomeGame"] or 0)
+        away_game = int(row["AwayGame"] or 0)
+
+        home_points = int(row["HomeTeamPoint"] or 0)
+        away_points = int(row["AwayTeamPoint"] or 0)
+
+        # Beregn server for det aktuelle historiske point
+        if home_game == 6 and away_game == 6:
+
+            if (
+                previous_row is not None
+                and int(previous_row["HomeGame"] or 0) == 6
+                and int(previous_row["AwayGame"] or 0) == 6
+            ):
+                previous_points = (
+                    int(previous_row["HomeTeamPoint"] or 0)
+                    + int(previous_row["AwayTeamPoint"] or 0)
+                )
+
+                server_offset = (
+                    0 if previous_points == 0
+                    else 1 + (previous_points - 1) // 2
+                )
+            else:
+                server_offset = 0
+
+            server_index = (
+                completed_games + server_offset
+            ) % player_count
+
+        else:
+            server_index = completed_games % player_count
+
+        server_id = server_order[server_index]
+
+        result.append({
+            "PointID": row["ID"],
+            "HomeSet": row["HomeSet"],
+            "AwaySet": row["AwaySet"],
+            "HomeGame": home_game,
+            "AwayGame": away_game,
+            "HomeTeamPoint": home_points,
+            "AwayTeamPoint": away_points,
+            "CompletedGamesBefore": completed_games,
+            "ServerIndex": server_index,
+            "ServerPlayerID": server_id
+        })
+
+        # Tæl afsluttet game efter at serveren for rækken er beregnet
+        if previous_row is not None:
+
+            same_set = (
+                int(row["HomeSet"] or 0)
+                == int(previous_row["HomeSet"] or 0)
+                and
+                int(row["AwaySet"] or 0)
+                == int(previous_row["AwaySet"] or 0)
+            )
+
+            previous_games = (
+                int(previous_row["HomeGame"] or 0)
+                + int(previous_row["AwayGame"] or 0)
+            )
+
+            current_games = home_game + away_game
+
+            if (
+                int(row["ClosedRow"] or 0) == 1
+                and same_set
+                and current_games == previous_games + 1
+            ):
+                completed_games += 1
+
+        previous_row = row
+
+    return result
+
+
+
+
+
+
+
+
+
+
 def get_current_server(cur, match_id, score, players):
     """
     Fælles indgang til servermotoren.
@@ -1208,6 +1382,30 @@ def read_match_livescore(match_id: int):
             score,
             players
         )
+
+
+
+# MIDlERTIDIG SERVERTEST FOR KAMP 624
+if int(match_id) == 624:
+    debug_result = debug_padel_server_history(
+        cur,
+        match_id,
+        players,
+        score.get("StartingServerMatchPlayerID")
+    )
+
+    print("=== SERVER DEBUG MATCH 624 ===")
+    for item in debug_result:
+        print(item)
+
+return {
+    "score": score,
+    "status": status,
+    "homePlayers": home,
+    "awayPlayers": away,
+    "setDefault": set_default,
+    "currentServerMatchPlayerID": current_server_match_player_id
+}
 
         # =====================================================
         # RESPONSE
