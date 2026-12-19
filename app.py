@@ -885,7 +885,7 @@ def calculate_padel_server(cur, match_id, score, players, starting_server_id):
 
     history = cur.fetchall()
 
-    # Tæl afsluttede almindelige games.
+    # Tæl afsluttede games, inklusive det sidste game ved sætskifte.
     # En game-afslutning tælles kun, når:
     # - ClosedRow = 1
     # - setscoren er uændret fra forrige række
@@ -911,12 +911,25 @@ def calculate_padel_server(cur, match_id, score, players, starting_server_id):
                 + int(row["AwayGame"] or 0)
             )
 
+                        
             if (
-                int(row["ClosedRow"] or 0) == 1
-                and same_set
-                and current_games == previous_games + 1
+            int(row["ClosedRow"] or 0) == 1
+            and (
+                (
+                    same_set
+                    and current_games == previous_games + 1
+                )
+                or (
+                    not same_set
+                    and current_games == 0
+                    and previous_games > 0
+                )
+            )
             ):
                 completed_games += 1
+
+
+            
 
         previous_row = row
 
