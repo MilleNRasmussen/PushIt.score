@@ -1375,6 +1375,7 @@ def get_server_stats(match_id: int):
                 "LostServeGames": 0,
                 "ServeHoldPct": None,
                 "GoldenWins": 0,
+                "GoldenBreaks": 0,
                 "Breaks": 0,
             }
 
@@ -1478,8 +1479,14 @@ def get_server_stats(match_id: int):
                 for game_row in game_rows
             )
 
-            if golden_point_reached and server_won:
-                stats["GoldenWins"] += 1
+           
+
+
+            if golden_point_reached:
+                if server_won:
+                    stats["GoldenWins"] += 1
+                else:
+                    stats["GoldenBreaks"] += 1
 
         # Beregn Serve Hold %
         for stats in player_stats.values():
