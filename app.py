@@ -1502,13 +1502,19 @@ def get_server_stats(match_id: int):
         home_stats = {
             "ServeGames": 0,
             "WonServeGames": 0,
-            "LostServeGames": 0
+            "LostServeGames": 0,
+            "GoldenWins": 0,
+            "GoldenBreaks": 0,
+            "Breaks": 0
         }
 
         away_stats = {
             "ServeGames": 0,
             "WonServeGames": 0,
-            "LostServeGames": 0
+            "LostServeGames": 0,
+            "GoldenWins": 0,
+            "GoldenBreaks": 0,
+            "Breaks": 0
         }
 
         for stats in player_stats.values():
@@ -1522,6 +1528,10 @@ def get_server_stats(match_id: int):
             target["ServeGames"] += stats["ServeGames"]
             target["WonServeGames"] += stats["WonServeGames"]
             target["LostServeGames"] += stats["LostServeGames"]
+            target["GoldenWins"] += stats["GoldenWins"]
+            target["GoldenBreaks"] += stats["GoldenBreaks"]
+            target["Breaks"] += stats["Breaks"]
+            
 
         for team_stats in (home_stats, away_stats):
 
