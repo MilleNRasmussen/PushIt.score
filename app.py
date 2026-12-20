@@ -1451,19 +1451,34 @@ def get_server_stats(match_id: int):
                 stats["Breaks"] += 1
 
             # Golden Point:
-            # Det afgørende point skal være spillet fra 40-40.
-            previous_home_point = int(
-                previous["HomeTeamPoint"] or 0
-            )
-            previous_away_point = int(
-                previous["AwayTeamPoint"] or 0
+            # Undersøg om gamet tidligere nåede 40-40.
+
+
+            
+
+            # Find starten på det aktuelle game
+            game_start = i - 1
+
+            while game_start > 0:
+                if int(history[game_start]["ClosedRow"] or 0) == 1:
+                    break
+                game_start -= 1
+
+            game_rows = history[game_start + 1:i]
+
+
+
+
+
+            
+
+            golden_point_reached = any(
+                int(game_row["HomeTeamPoint"] or 0) == 40
+                and int(game_row["AwayTeamPoint"] or 0) == 40
+                for game_row in game_rows
             )
 
-            if (
-                previous_home_point == 40
-                and previous_away_point == 40
-                and server_won
-            ):
+            if golden_point_reached and server_won:
                 stats["GoldenWins"] += 1
 
         # Beregn Serve Hold %
