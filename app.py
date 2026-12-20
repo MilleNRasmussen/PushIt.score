@@ -1338,10 +1338,12 @@ def get_server_stats(match_id: int):
             starting_server_id
         )
 
-        # Hent den tilhørende pointhistorik
+# Hent den tilhørende pointhistorik
         cur.execute("""
             SELECT
                 ID,
+                HomeTeamPoint,
+                AwayTeamPoint,
                 HomeGame,
                 AwayGame,
                 HomeSet,
@@ -1354,7 +1356,6 @@ def get_server_stats(match_id: int):
         """, (match_id,))
 
         history = cur.fetchall()
-
         # Initialiser statistik for hver spiller
         player_stats = {}
 
@@ -1372,7 +1373,9 @@ def get_server_stats(match_id: int):
                 "ServeGames": 0,
                 "WonServeGames": 0,
                 "LostServeGames": 0,
-                "ServeHoldPct": None
+                "ServeHoldPct": None,
+                "GoldenWins": 0,
+                "Breaks": 0,
             }
 
         # Gennemgå historikken
@@ -1431,19 +1434,37 @@ def get_server_stats(match_id: int):
                 continue
 
             stats = player_stats[server_id]
+            server_team = stats["Team"]
 
             stats["ServeGames"] += 1
 
-            server_team = stats["Team"]
-
-            if (
+            server_won = (
                 (server_team == "home" and home_won)
                 or
                 (server_team == "away" and not home_won)
-            ):
+            )
+
+            if server_won:
                 stats["WonServeGames"] += 1
             else:
                 stats["LostServeGames"] += 1
+                stats["Breaks"] += 1
+
+            # Golden Point:
+            # Det afgørende point skal være spillet fra 40-40.
+            previous_home_point = int(
+                previous["HomeTeamPoint"] or 0
+            )
+            previous_away_point = int(
+                previous["AwayTeamPoint"] or 0
+            )
+
+            if (
+                previous_home_point == 40
+                and previous_away_point == 40
+                and server_won
+            ):
+                stats["GoldenWins"] += 1
 
         # Beregn Serve Hold %
         for stats in player_stats.values():
