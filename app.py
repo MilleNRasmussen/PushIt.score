@@ -1387,6 +1387,7 @@ def get_server_stats(match_id: int):
                 player_stats[player_id] = {
                 "PlayerID": player_id,
                 "PlayerNumber": player_number,
+                "PlayerName": player["PlayerName"],
                 "Team": team,
                 "ServeGames": 0,
                 "WonServeGames": 0,
