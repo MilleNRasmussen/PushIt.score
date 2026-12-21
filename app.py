@@ -1319,14 +1319,21 @@ def get_server_stats(match_id: int):
             return {"error": "Kampen har ingen registreret startserver"}
 
         # Hent kampens spillere
+              
+
+
         cur.execute("""
             SELECT
-                PlayerID,
-                PlayerNumber
-            FROM MatchPlayers
-            WHERE MatchID = %s
-            ORDER BY PlayerNumber
+                mp.PlayerID,
+                mp.PlayerNumber,
+                u.Navn AS PlayerName
+            FROM MatchPlayers mp
+            JOIN Users u ON u.ID = mp.PlayerID
+            WHERE mp.MatchID = %s
+            ORDER BY mp.PlayerNumber
         """, (match_id,))
+
+
 
         players = cur.fetchall()
 
