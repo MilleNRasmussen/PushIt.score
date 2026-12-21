@@ -1362,14 +1362,25 @@ def get_server_stats(match_id: int):
         for player in players:
             player_id = int(player["PlayerID"])
 
-            player_stats[player_id] = {
+
+            # Initialiser statistik for hver spiller
+            player_stats = {}
+
+            for player in players:
+                player_id = int(player["PlayerID"])
+                player_number = int(player["PlayerNumber"])
+
+                # Single: spiller 1 = hjemme, spiller 2 = ude
+                # Double: spiller 1+2 = hjemme, spiller 3+4 = ude
+                if len(players) == 2:
+                    team = "home" if player_number == 1 else "away"
+                else:
+                    team = "home" if player_number <= 2 else "away"
+
+                player_stats[player_id] = {
                 "PlayerID": player_id,
-                "PlayerNumber": int(player["PlayerNumber"]),
-                "Team": (
-                    "home"
-                    if int(player["PlayerNumber"]) <= 2
-                    else "away"
-                ),
+                "PlayerNumber": player_number,
+                "Team": team,
                 "ServeGames": 0,
                 "WonServeGames": 0,
                 "LostServeGames": 0,
@@ -1378,6 +1389,16 @@ def get_server_stats(match_id: int):
                 "GoldenBreaks": 0,
                 "Breaks": 0,
             }
+
+
+
+
+
+
+
+
+
+
 
         # Gennemgå historikken
         for i in range(1, min(len(history), len(server_history))):
