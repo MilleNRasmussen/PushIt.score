@@ -5302,8 +5302,12 @@ def get_scoreboard(token: str):
     try:
         with conn.cursor() as cursor:
 
+            # 1. Hent klubben
             cursor.execute("""
-                SELECT ID, ClubName, PublicToken
+                SELECT
+                    ID,
+                    ClubName,
+                    PublicToken
                 FROM CustomerClub
                 WHERE PublicToken = %s
                   AND IsActive = 1
@@ -5317,6 +5321,7 @@ def get_scoreboard(token: str):
                     detail="Club not found"
                 )
 
+            # 2. Hent færdigspillede kampe
             cursor.execute("""
                 SELECT
                     mh.ID AS MatchID,
@@ -5337,8 +5342,10 @@ def get_scoreboard(token: str):
 
             matches = cursor.fetchall()
 
+            # 3. Hent spillere og resultater for hver kamp
             for match in matches:
 
+                # Hent spillere
                 cursor.execute("""
                     SELECT
                         mp.PlayerNumber,
@@ -5357,17 +5364,23 @@ def get_scoreboard(token: str):
 
                 players = cursor.fetchall()
 
-                match["HomePlayers"] = [
-                    p for p in players
-                    if p["PlayerNumber"] in (1, 2)
-                ]
+                # Opdel spillere på hold
+                if len(players) == 2:
+                    match["HomePlayers"] = [players[0]]
+                    match["AwayPlayers"] = [players[1]]
 
-                match["AwayPlayers"] = [
-                    p for p in players
-                    if p["PlayerNumber"] in (3, 4)
-                ]
+                else:
+                    match["HomePlayers"] = [
+                        p for p in players
+                        if p["PlayerNumber"] in (1, 2)
+                    ]
 
-                # Sætresultater
+                    match["AwayPlayers"] = [
+                        p for p in players
+                        if p["PlayerNumber"] in (3, 4)
+                    ]
+
+                # Hent sætresultater
                 cursor.execute("""
                     SELECT
                         SetNo,
@@ -5380,6 +5393,7 @@ def get_scoreboard(token: str):
 
                 match["SetScores"] = cursor.fetchall()
 
+            # 4. Returner scoreboard
             return {
                 "club": club,
                 "matches": matches
