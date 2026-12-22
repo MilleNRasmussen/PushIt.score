@@ -5302,7 +5302,7 @@ def get_scoreboard(token: str):
     try:
         with conn.cursor() as cursor:
 
-            # 1. Find kunden via det indsendte token
+            # 1. Find kunden via token
             cursor.execute("""
                 SELECT
                     ID,
@@ -5325,7 +5325,7 @@ def get_scoreboard(token: str):
             club_id = club["ClubID"]
 
             # 2. Hent alle færdigspillede kampe
-            #    fra samtlige aktive tokens under kunden
+            #    fra alle aktive tokens under samme kunde
             cursor.execute("""
                 SELECT
                     mh.ID AS MatchID,
@@ -5339,8 +5339,9 @@ def get_scoreboard(token: str):
                 FROM MatchHeader mh
                 LEFT JOIN MatchType mt
                     ON mt.ID = mh.MatchTypeID
-                WHERE mh.PublicToken IN (
-                    SELECT PublicToken
+                WHERE mh.PublicToken COLLATE utf8mb4_general_ci IN (
+                    SELECT
+                        PublicToken COLLATE utf8mb4_general_ci
                     FROM CustomerClub
                     WHERE ClubID = %s
                       AND IsActive = 1
@@ -5354,6 +5355,7 @@ def get_scoreboard(token: str):
             # 3. Hent spillere og sætresultater
             for match in matches:
 
+                # Hent spillere
                 cursor.execute("""
                     SELECT
                         mp.PlayerNumber,
@@ -5376,6 +5378,7 @@ def get_scoreboard(token: str):
                 if len(players) == 2:
                     match["HomePlayers"] = [players[0]]
                     match["AwayPlayers"] = [players[1]]
+
                 else:
                     match["HomePlayers"] = [
                         p for p in players
@@ -5400,6 +5403,7 @@ def get_scoreboard(token: str):
 
                 match["SetScores"] = cursor.fetchall()
 
+            # 4. Returner scoreboard
             return {
                 "club": club,
                 "matches": matches
@@ -5407,7 +5411,6 @@ def get_scoreboard(token: str):
 
     finally:
         conn.close()
-
 class CorporateButtonCreate(BaseModel):
     button_id: str
     public_token: str
