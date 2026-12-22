@@ -5302,12 +5302,8 @@ def get_scoreboard(token: str):
     try:
         with conn.cursor() as cursor:
 
-            # Hent klubben
             cursor.execute("""
-                SELECT
-                    ID,
-                    ClubName,
-                    PublicToken
+                SELECT ID, ClubName, PublicToken
                 FROM CustomerClub
                 WHERE PublicToken = %s
                   AND IsActive = 1
@@ -5321,7 +5317,6 @@ def get_scoreboard(token: str):
                     detail="Club not found"
                 )
 
-            # Hent færdigspillede kampe
             cursor.execute("""
                 SELECT
                     mh.ID AS MatchID,
@@ -5342,10 +5337,8 @@ def get_scoreboard(token: str):
 
             matches = cursor.fetchall()
 
-            # Hent spillere og sætresultater
             for match in matches:
 
-                # Spillere
                 cursor.execute("""
                     SELECT
                         mp.PlayerNumber,
@@ -5362,7 +5355,17 @@ def get_scoreboard(token: str):
                     ORDER BY mp.PlayerNumber
                 """, (match["MatchID"],))
 
-                match["Players"] = cursor.fetchall()
+                players = cursor.fetchall()
+
+                match["HomePlayers"] = [
+                    p for p in players
+                    if p["PlayerNumber"] in (1, 2)
+                ]
+
+                match["AwayPlayers"] = [
+                    p for p in players
+                    if p["PlayerNumber"] in (3, 4)
+                ]
 
                 # Sætresultater
                 cursor.execute("""
@@ -5384,7 +5387,6 @@ def get_scoreboard(token: str):
 
     finally:
         conn.close()
-
 
 class CorporateButtonCreate(BaseModel):
     button_id: str
