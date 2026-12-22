@@ -5295,6 +5295,90 @@ def get_club(token: str):
 
 
 
+@app.get("/api/scoreboard/{token}")
+def get_scoreboard(token: str):
+    conn = get_conn()
+
+    try:
+        with conn.cursor() as cursor:
+
+            # Hent klubben via token
+            cursor.execute("""
+                SELECT ID, ClubName, PublicToken
+                FROM CustomerClub
+                WHERE PublicToken = %s
+                  AND IsActive = 1
+            """, (token,))
+
+            club = cursor.fetchone()
+
+            if not club:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Club not found"
+                )
+
+            # Hent alle kampe tilknyttet tokenet
+            cursor.execute("""
+                SELECT
+                    mh.ID AS MatchID,
+                    mh.Timestamp,
+                    mh.StartedAt,
+                    mh.FinishedAt,
+                    mh.Status,
+                    mh.IsCompleted,
+                    mh.MatchTypeID,
+                    mt.Name AS MatchTypeName
+                FROM MatchHeader mh
+                LEFT JOIN MatchType mt
+                    ON mt.ID = mh.MatchTypeID
+                WHERE mh.PublicToken = %s
+                ORDER BY
+                    CASE
+                        WHEN mh.Status = 'Live' THEN 1
+                        WHEN mh.Status IN (
+                            'Paused',
+                            'SystemPaused',
+                            'ManualPaused'
+                        ) THEN 2
+                        ELSE 3
+                    END,
+                    mh.Timestamp DESC
+            """, (token,))
+
+            matches = cursor.fetchall()
+
+            # Hent spillere til kampene
+            for match in matches:
+                cursor.execute("""
+                    SELECT
+                        mp.PlayerNumber,
+                        u.ID AS PlayerID,
+                        u.Navn AS PlayerName,
+                        COALESCE(
+                            NULLIF(u.AvatarR2CloudFlare, ''),
+                            CONCAT('/avatars/', u.ID, '.png')
+                        ) AS Avatar
+                    FROM MatchPlayers mp
+                    LEFT JOIN Users u
+                        ON u.ID = mp.PlayerID
+                    WHERE mp.MatchID = %s
+                    ORDER BY mp.PlayerNumber
+                """, (match["MatchID"],))
+
+                match["Players"] = cursor.fetchall()
+
+            return {
+                "club": club,
+                "matches": matches
+            }
+
+    finally:
+        conn.close()
+
+
+
+
 class CorporateButtonCreate(BaseModel):
     button_id: str
     public_token: str
