@@ -5302,10 +5302,11 @@ def get_scoreboard(token: str):
     try:
         with conn.cursor() as cursor:
 
-            # 1. Hent klubben
+            # 1. Find kunden via det indsendte token
             cursor.execute("""
                 SELECT
                     ID,
+                    ClubID,
                     ClubName,
                     PublicToken
                 FROM CustomerClub
@@ -5321,7 +5322,10 @@ def get_scoreboard(token: str):
                     detail="Club not found"
                 )
 
-            # 2. Hent færdigspillede kampe
+            club_id = club["ClubID"]
+
+            # 2. Hent alle færdigspillede kampe
+            #    fra samtlige aktive tokens under kunden
             cursor.execute("""
                 SELECT
                     mh.ID AS MatchID,
@@ -5335,17 +5339,21 @@ def get_scoreboard(token: str):
                 FROM MatchHeader mh
                 LEFT JOIN MatchType mt
                     ON mt.ID = mh.MatchTypeID
-                WHERE mh.PublicToken = %s
+                WHERE mh.PublicToken IN (
+                    SELECT PublicToken
+                    FROM CustomerClub
+                    WHERE ClubID = %s
+                      AND IsActive = 1
+                )
                   AND mh.IsCompleted = 1
                 ORDER BY mh.Timestamp DESC
-            """, (token,))
+            """, (club_id,))
 
             matches = cursor.fetchall()
 
-            # 3. Hent spillere og resultater for hver kamp
+            # 3. Hent spillere og sætresultater
             for match in matches:
 
-                # Hent spillere
                 cursor.execute("""
                     SELECT
                         mp.PlayerNumber,
@@ -5368,7 +5376,6 @@ def get_scoreboard(token: str):
                 if len(players) == 2:
                     match["HomePlayers"] = [players[0]]
                     match["AwayPlayers"] = [players[1]]
-
                 else:
                     match["HomePlayers"] = [
                         p for p in players
@@ -5393,7 +5400,6 @@ def get_scoreboard(token: str):
 
                 match["SetScores"] = cursor.fetchall()
 
-            # 4. Returner scoreboard
             return {
                 "club": club,
                 "matches": matches
