@@ -5302,9 +5302,12 @@ def get_scoreboard(token: str):
     try:
         with conn.cursor() as cursor:
 
-            # Hent klubben via token
+            # Hent klubben
             cursor.execute("""
-                SELECT ID, ClubName, PublicToken
+                SELECT
+                    ID,
+                    ClubName,
+                    PublicToken
                 FROM CustomerClub
                 WHERE PublicToken = %s
                   AND IsActive = 1
@@ -5318,7 +5321,7 @@ def get_scoreboard(token: str):
                     detail="Club not found"
                 )
 
-            # Hent alle kampe tilknyttet tokenet
+            # Hent færdigspillede kampe
             cursor.execute("""
                 SELECT
                     mh.ID AS MatchID,
@@ -5333,23 +5336,16 @@ def get_scoreboard(token: str):
                 LEFT JOIN MatchType mt
                     ON mt.ID = mh.MatchTypeID
                 WHERE mh.PublicToken = %s
-                ORDER BY
-                    CASE
-                        WHEN mh.Status = 'Live' THEN 1
-                        WHEN mh.Status IN (
-                            'Paused',
-                            'SystemPaused',
-                            'ManualPaused'
-                        ) THEN 2
-                        ELSE 3
-                    END,
-                    mh.Timestamp DESC
+                  AND mh.IsCompleted = 1
+                ORDER BY mh.Timestamp DESC
             """, (token,))
 
             matches = cursor.fetchall()
 
-            # Hent spillere til kampene
+            # Hent spillere og sætresultater
             for match in matches:
+
+                # Spillere
                 cursor.execute("""
                     SELECT
                         mp.PlayerNumber,
@@ -5368,6 +5364,19 @@ def get_scoreboard(token: str):
 
                 match["Players"] = cursor.fetchall()
 
+                # Sætresultater
+                cursor.execute("""
+                    SELECT
+                        SetNo,
+                        HomeGames,
+                        AwayGames
+                    FROM MatchSetScore
+                    WHERE MatchHeaderID = %s
+                    ORDER BY SetNo
+                """, (match["MatchID"],))
+
+                match["SetScores"] = cursor.fetchall()
+
             return {
                 "club": club,
                 "matches": matches
@@ -5375,8 +5384,6 @@ def get_scoreboard(token: str):
 
     finally:
         conn.close()
-
-
 
 
 class CorporateButtonCreate(BaseModel):
