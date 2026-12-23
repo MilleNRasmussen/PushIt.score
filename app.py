@@ -5295,6 +5295,7 @@ def get_club(token: str):
 
 
 
+
 @app.get("/api/scoreboard/{token}")
 def get_scoreboard(token: str):
     conn = get_conn()
@@ -5305,13 +5306,15 @@ def get_scoreboard(token: str):
             # 1. Find kunden via token
             cursor.execute("""
                 SELECT
-                    ID,
-                    ClubID,
-                    ClubName,
-                    PublicToken
-                FROM CustomerClub
-                WHERE PublicToken = %s
-                  AND IsActive = 1
+                    c.ID AS ClubID,
+                    c.ClubName
+                FROM CustomerClub cc
+                INNER JOIN Clubs c
+                    ON c.ID = cc.ClubID
+                WHERE cc.PublicToken COLLATE utf8mb4_general_ci =
+                      %s COLLATE utf8mb4_general_ci
+                  AND cc.IsActive = 1
+                  AND c.IsActive = 1
             """, (token,))
 
             club = cursor.fetchone()
@@ -5324,11 +5327,25 @@ def get_scoreboard(token: str):
 
             club_id = club["ClubID"]
 
-            # 2. Hent alle færdigspillede kampe
-            #    fra alle aktive tokens under samme kunde
+            # 2. Hent alle aktive baner under kunden
+            cursor.execute("""
+                SELECT
+                    ID AS CustomerClubID,
+                    ClubName AS CourtName,
+                    PublicToken
+                FROM CustomerClub
+                WHERE ClubID = %s
+                  AND IsActive = 1
+                ORDER BY ClubName
+            """, (club_id,))
+
+            courts = cursor.fetchall()
+
+            # 3. Hent færdigspillede kampe fra alle baner
             cursor.execute("""
                 SELECT
                     mh.ID AS MatchID,
+                    mh.PublicToken,
                     mh.Timestamp,
                     mh.StartedAt,
                     mh.FinishedAt,
@@ -5340,8 +5357,7 @@ def get_scoreboard(token: str):
                 LEFT JOIN MatchType mt
                     ON mt.ID = mh.MatchTypeID
                 WHERE mh.PublicToken COLLATE utf8mb4_general_ci IN (
-                    SELECT
-                        PublicToken COLLATE utf8mb4_general_ci
+                    SELECT PublicToken COLLATE utf8mb4_general_ci
                     FROM CustomerClub
                     WHERE ClubID = %s
                       AND IsActive = 1
@@ -5352,10 +5368,9 @@ def get_scoreboard(token: str):
 
             matches = cursor.fetchall()
 
-            # 3. Hent spillere og sætresultater
+            # 4. Hent spillere og sætresultater
             for match in matches:
 
-                # Hent spillere
                 cursor.execute("""
                     SELECT
                         mp.PlayerNumber,
@@ -5374,11 +5389,9 @@ def get_scoreboard(token: str):
 
                 players = cursor.fetchall()
 
-                # Opdel spillere på hold
                 if len(players) == 2:
                     match["HomePlayers"] = [players[0]]
                     match["AwayPlayers"] = [players[1]]
-
                 else:
                     match["HomePlayers"] = [
                         p for p in players
@@ -5390,7 +5403,16 @@ def get_scoreboard(token: str):
                         if p["PlayerNumber"] in (3, 4)
                     ]
 
-                # Hent sætresultater
+                # Find hvilken bane kampen tilhører
+                match["CourtName"] = next(
+                    (
+                        court["CourtName"]
+                        for court in courts
+                        if court["PublicToken"] == match["PublicToken"]
+                    ),
+                    None
+                )
+
                 cursor.execute("""
                     SELECT
                         SetNo,
@@ -5403,14 +5425,26 @@ def get_scoreboard(token: str):
 
                 match["SetScores"] = cursor.fetchall()
 
-            # 4. Returner scoreboard
             return {
                 "club": club,
+                "courts": courts,
                 "matches": matches
             }
 
     finally:
         conn.close()
+
+
+
+
+
+
+
+
+
+
+
+
 class CorporateButtonCreate(BaseModel):
     button_id: str
     public_token: str
