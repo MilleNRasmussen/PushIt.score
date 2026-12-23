@@ -5297,6 +5297,7 @@ def get_club(token: str):
 
 
 
+
 @app.get("/api/scoreboard/{token}")
 def get_scoreboard(token: str):
     conn = get_conn()
@@ -5410,7 +5411,7 @@ def get_scoreboard(token: str):
                 match_id = match["MatchID"]
 
                 # -------------------------------------------------
-                # HENT KAMPENS SPILLERE
+                # HENT KAMPENS SPILLERE OG AVATARS
                 # -------------------------------------------------
 
                 cursor.execute("""
@@ -5430,6 +5431,11 @@ def get_scoreboard(token: str):
                 """, (match_id,))
 
                 players = cursor.fetchall()
+
+                # Tilføj både Avatar og avatar
+                # Så frontend kan bruge lille eller stort A
+                for player in players:
+                    player["avatar"] = player["Avatar"]
 
                 # Opdel hold
                 if len(players) == 2:
@@ -5549,6 +5555,7 @@ def get_scoreboard(token: str):
                             "PlayerID": player_id,
                             "PlayerName": player["PlayerName"],
                             "Avatar": player["Avatar"],
+                            "avatar": player["avatar"],
 
                             "Matches": 0,
                             "Wins": 0,
@@ -5557,7 +5564,6 @@ def get_scoreboard(token: str):
                             "WinPercentage": 0,
                             "RankingScore": 0,
 
-                            # Score Hold %
                             "ServeGames": 0,
                             "WonServeGames": 0,
                             "ServeHoldPct": None
@@ -5589,7 +5595,6 @@ def get_scoreboard(token: str):
 
                 if starting_server_id:
 
-                    # Hent spillere til servermotoren
                     cursor.execute("""
                         SELECT
                             PlayerID,
@@ -5601,7 +5606,6 @@ def get_scoreboard(token: str):
 
                     server_players = cursor.fetchall()
 
-                    # Beregn serverhistorik med eksisterende funktion
                     server_history = debug_padel_server_history(
                         cursor,
                         match_id,
@@ -5609,7 +5613,6 @@ def get_scoreboard(token: str):
                         starting_server_id
                     )
 
-                    # Hent pointhistorik
                     cursor.execute("""
                         SELECT
                             ID,
@@ -5628,7 +5631,6 @@ def get_scoreboard(token: str):
 
                     history = cursor.fetchall()
 
-                    # Gennemgå afsluttede games
                     for i in range(
                         1,
                         min(len(history), len(server_history))
@@ -5637,7 +5639,6 @@ def get_scoreboard(token: str):
                         row = history[i]
                         previous = history[i - 1]
 
-                        # Kun afsluttede games
                         if int(row["ClosedRow"] or 0) != 1:
                             continue
 
@@ -5667,7 +5668,6 @@ def get_scoreboard(token: str):
                             row["AwaySet"] or 0
                         )
 
-                        # Find ud af om et game faktisk blev afsluttet
                         same_set = (
                             previous_home_set == current_home_set
                             and previous_away_set == current_away_set
@@ -5692,7 +5692,6 @@ def get_scoreboard(token: str):
                                 current_home_set > previous_home_set
                             )
 
-                        # Find serveren fra den eksisterende serverhistorik
                         server_id = int(
                             server_history[i]["ServerPlayerID"]
                         )
@@ -5702,7 +5701,6 @@ def get_scoreboard(token: str):
 
                         stats = player_stats[server_id]
 
-                        # Find serverens hold
                         server_player = next(
                             (
                                 p for p in server_players
@@ -5718,7 +5716,6 @@ def get_scoreboard(token: str):
                             int(server_player["PlayerNumber"]) <= 2
                         )
 
-                        # Registrer serverparti
                         stats["ServeGames"] += 1
 
                         server_won = (
@@ -5738,7 +5735,6 @@ def get_scoreboard(token: str):
 
             for stats in player_stats.values():
 
-                # Faktisk sejrsprocent
                 if stats["Matches"] > 0:
 
                     stats["WinPercentage"] = round(
@@ -5750,7 +5746,6 @@ def get_scoreboard(token: str):
 
                     stats["WinPercentage"] = 0
 
-                # Vægtet ranking score
                 stats["RankingScore"] = round(
                     (
                         (stats["Wins"] + 2.5)
@@ -5760,7 +5755,6 @@ def get_scoreboard(token: str):
                     1
                 )
 
-                # Score Hold %
                 if stats["ServeGames"] > 0:
 
                     stats["ServeHoldPct"] = round(
@@ -5811,10 +5805,6 @@ def get_scoreboard(token: str):
 
     finally:
         conn.close()
-
-
-
-
 
 
 
