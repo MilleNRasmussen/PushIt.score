@@ -5304,7 +5304,10 @@ def get_scoreboard(token: str):
     try:
         with conn.cursor() as cursor:
 
-            # 1. Find kunden via token
+            # =====================================================
+            # 1. FIND KUNDEN VIA TOKEN
+            # =====================================================
+
             cursor.execute("""
                 SELECT
                     c.ID AS ClubID,
@@ -5328,7 +5331,10 @@ def get_scoreboard(token: str):
 
             club_id = club["ClubID"]
 
-            # 2. Hent alle aktive baner
+            # =====================================================
+            # 2. HENT ALLE AKTIVE BANER UNDER KUNDEN
+            # =====================================================
+
             cursor.execute("""
                 SELECT
                     ID AS CustomerClubID,
@@ -5342,7 +5348,6 @@ def get_scoreboard(token: str):
 
             courts = cursor.fetchall()
 
-            # Statistik pr. bane
             court_stats = {}
 
             for court in courts:
@@ -5354,7 +5359,10 @@ def get_scoreboard(token: str):
                     "AwayWins": 0
                 }
 
-            # 3. Hent alle færdigspillede kampe
+            # =====================================================
+            # 3. HENT ALLE FÆRDIGSPILLEDE KAMPE
+            # =====================================================
+
             cursor.execute("""
                 SELECT
                     mh.ID AS MatchID,
@@ -5365,6 +5373,7 @@ def get_scoreboard(token: str):
                     mh.Status,
                     mh.IsCompleted,
                     mh.MatchTypeID,
+                    mh.StartingServerMatchPlayerID,
                     mt.Name AS MatchTypeName
                 FROM MatchHeader mh
                 LEFT JOIN MatchType mt
@@ -5381,18 +5390,29 @@ def get_scoreboard(token: str):
 
             matches = cursor.fetchall()
 
-            # 4. Samlet statistik
+            # =====================================================
+            # 4. INITIALISER SAMLET STATISTIK
+            # =====================================================
+
             total_players = set()
+
             home_wins = 0
             away_wins = 0
 
-            # Individuel spillerstatistik
             player_stats = {}
 
-            # 5. Gennemgå alle kampe
+            # =====================================================
+            # 5. GENNEMGÅ ALLE KAMPE
+            # =====================================================
+
             for match in matches:
 
-                # Hent spillere
+                match_id = match["MatchID"]
+
+                # -------------------------------------------------
+                # HENT KAMPENS SPILLERE
+                # -------------------------------------------------
+
                 cursor.execute("""
                     SELECT
                         mp.PlayerNumber,
@@ -5407,15 +5427,18 @@ def get_scoreboard(token: str):
                         ON u.ID = mp.PlayerID
                     WHERE mp.MatchID = %s
                     ORDER BY mp.PlayerNumber
-                """, (match["MatchID"],))
+                """, (match_id,))
 
                 players = cursor.fetchall()
 
                 # Opdel hold
                 if len(players) == 2:
+
                     match["HomePlayers"] = [players[0]]
                     match["AwayPlayers"] = [players[1]]
+
                 else:
+
                     match["HomePlayers"] = [
                         p for p in players
                         if p["PlayerNumber"] in (1, 2)
@@ -5426,7 +5449,10 @@ def get_scoreboard(token: str):
                         if p["PlayerNumber"] in (3, 4)
                     ]
 
-                # Find banen
+                # -------------------------------------------------
+                # FIND BANEN
+                # -------------------------------------------------
+
                 match["CourtName"] = next(
                     (
                         court["CourtName"]
@@ -5436,7 +5462,10 @@ def get_scoreboard(token: str):
                     None
                 )
 
-                # Hent sætresultater
+                # -------------------------------------------------
+                # HENT SÆTRESULTATER
+                # -------------------------------------------------
+
                 cursor.execute("""
                     SELECT
                         SetNo,
@@ -5445,42 +5474,54 @@ def get_scoreboard(token: str):
                     FROM MatchSetScore
                     WHERE MatchHeaderID = %s
                     ORDER BY SetNo
-                """, (match["MatchID"],))
+                """, (match_id,))
 
                 set_scores = cursor.fetchall()
+
                 match["SetScores"] = set_scores
 
-                # Beregn vundne sæt
                 home_sets = 0
                 away_sets = 0
 
                 for score in set_scores:
+
                     if score["HomeGames"] > score["AwayGames"]:
                         home_sets += 1
+
                     elif score["AwayGames"] > score["HomeGames"]:
                         away_sets += 1
 
                 match["HomeSetsWon"] = home_sets
                 match["AwaySetsWon"] = away_sets
 
-                # Find kampens vinder
+                # -------------------------------------------------
+                # FIND KAMPENS VINDER
+                # -------------------------------------------------
+
                 if home_sets > away_sets:
+
                     winner = "Home"
                     home_wins += 1
 
                 elif away_sets > home_sets:
+
                     winner = "Away"
                     away_wins += 1
 
                 else:
+
                     winner = None
 
                 match["Winner"] = winner
 
-                # Statistik pr. bane
+                # -------------------------------------------------
+                # STATISTIK PR. BANE
+                # -------------------------------------------------
+
                 court_token = match["PublicToken"]
 
                 if court_token in court_stats:
+
                     court_stats[court_token]["TotalMatches"] += 1
 
                     if winner == "Home":
@@ -5489,30 +5530,44 @@ def get_scoreboard(token: str):
                     elif winner == "Away":
                         court_stats[court_token]["AwayWins"] += 1
 
-                # 6. Individuel spillerstatistik
+                # =================================================
+                # 6. INDIVIDUEL SPILLERSTATISTIK
+                # =================================================
+
                 for player in players:
 
-                    player_id = player["PlayerID"]
-
-                    if player_id is None:
+                    if player["PlayerID"] is None:
                         continue
+
+                    player_id = int(player["PlayerID"])
 
                     total_players.add(player_id)
 
                     if player_id not in player_stats:
+
                         player_stats[player_id] = {
                             "PlayerID": player_id,
                             "PlayerName": player["PlayerName"],
                             "Avatar": player["Avatar"],
+
                             "Matches": 0,
                             "Wins": 0,
-                            "Losses": 0
+                            "Losses": 0,
+
+                            "WinPercentage": 0,
+                            "RankingScore": 0,
+
+                            # Score Hold %
+                            "ServeGames": 0,
+                            "WonServeGames": 0,
+                            "ServeHoldPct": None
                         }
 
                     stats = player_stats[player_id]
+
                     stats["Matches"] += 1
 
-                    player_number = player["PlayerNumber"]
+                    player_number = int(player["PlayerNumber"])
 
                     if winner == "Home" and player_number in (1, 2):
                         stats["Wins"] += 1
@@ -5526,32 +5581,214 @@ def get_scoreboard(token: str):
                     elif winner == "Away" and player_number in (1, 2):
                         stats["Losses"] += 1
 
-            # 7. Beregn sejrsprocent
+                # =================================================
+                # 7. SCORE HOLD % – EKSISTERENDE SERVERMOTOR
+                # =================================================
+
+                starting_server_id = match["StartingServerMatchPlayerID"]
+
+                if starting_server_id:
+
+                    # Hent spillere til servermotoren
+                    cursor.execute("""
+                        SELECT
+                            PlayerID,
+                            PlayerNumber
+                        FROM MatchPlayers
+                        WHERE MatchID = %s
+                        ORDER BY PlayerNumber
+                    """, (match_id,))
+
+                    server_players = cursor.fetchall()
+
+                    # Beregn serverhistorik med eksisterende funktion
+                    server_history = debug_padel_server_history(
+                        cursor,
+                        match_id,
+                        server_players,
+                        starting_server_id
+                    )
+
+                    # Hent pointhistorik
+                    cursor.execute("""
+                        SELECT
+                            ID,
+                            HomeTeamPoint,
+                            AwayTeamPoint,
+                            HomeGame,
+                            AwayGame,
+                            HomeSet,
+                            AwaySet,
+                            ClosedRow
+                        FROM MatchDetailPoint
+                        WHERE MatchHeaderID = %s
+                          AND Deleted = 0
+                        ORDER BY ID
+                    """, (match_id,))
+
+                    history = cursor.fetchall()
+
+                    # Gennemgå afsluttede games
+                    for i in range(
+                        1,
+                        min(len(history), len(server_history))
+                    ):
+
+                        row = history[i]
+                        previous = history[i - 1]
+
+                        # Kun afsluttede games
+                        if int(row["ClosedRow"] or 0) != 1:
+                            continue
+
+                        previous_games = (
+                            int(previous["HomeGame"] or 0)
+                            + int(previous["AwayGame"] or 0)
+                        )
+
+                        current_games = (
+                            int(row["HomeGame"] or 0)
+                            + int(row["AwayGame"] or 0)
+                        )
+
+                        previous_home_set = int(
+                            previous["HomeSet"] or 0
+                        )
+
+                        previous_away_set = int(
+                            previous["AwaySet"] or 0
+                        )
+
+                        current_home_set = int(
+                            row["HomeSet"] or 0
+                        )
+
+                        current_away_set = int(
+                            row["AwaySet"] or 0
+                        )
+
+                        # Find ud af om et game faktisk blev afsluttet
+                        same_set = (
+                            previous_home_set == current_home_set
+                            and previous_away_set == current_away_set
+                        )
+
+                        if same_set:
+
+                            if current_games != previous_games + 1:
+                                continue
+
+                            home_won = (
+                                int(row["HomeGame"] or 0)
+                                > int(previous["HomeGame"] or 0)
+                            )
+
+                        else:
+
+                            if current_games != 0:
+                                continue
+
+                            home_won = (
+                                current_home_set > previous_home_set
+                            )
+
+                        # Find serveren fra den eksisterende serverhistorik
+                        server_id = int(
+                            server_history[i]["ServerPlayerID"]
+                        )
+
+                        if server_id not in player_stats:
+                            continue
+
+                        stats = player_stats[server_id]
+
+                        # Find serverens hold
+                        server_player = next(
+                            (
+                                p for p in server_players
+                                if int(p["PlayerID"]) == server_id
+                            ),
+                            None
+                        )
+
+                        if not server_player:
+                            continue
+
+                        server_is_home = (
+                            int(server_player["PlayerNumber"]) <= 2
+                        )
+
+                        # Registrer serverparti
+                        stats["ServeGames"] += 1
+
+                        server_won = (
+                            (server_is_home and home_won)
+                            or
+                            (not server_is_home and not home_won)
+                        )
+
+                        if server_won:
+                            stats["WonServeGames"] += 1
+
+            # =====================================================
+            # 8. BEREGN PROCENTER OG RANKING
+            # =====================================================
+
             player_statistics = []
 
             for stats in player_stats.values():
 
+                # Faktisk sejrsprocent
                 if stats["Matches"] > 0:
+
                     stats["WinPercentage"] = round(
                         stats["Wins"] / stats["Matches"] * 100,
                         1
                     )
+
                 else:
+
                     stats["WinPercentage"] = 0
+
+                # Vægtet ranking score
+                stats["RankingScore"] = round(
+                    (
+                        (stats["Wins"] + 2.5)
+                        /
+                        (stats["Matches"] + 5)
+                    ) * 100,
+                    1
+                )
+
+                # Score Hold %
+                if stats["ServeGames"] > 0:
+
+                    stats["ServeHoldPct"] = round(
+                        stats["WonServeGames"]
+                        / stats["ServeGames"] * 100,
+                        1
+                    )
+
+                else:
+
+                    stats["ServeHoldPct"] = None
 
                 player_statistics.append(stats)
 
-            # Sorter efter antal sejre
+            # Sorter efter vægtet ranking score
             player_statistics.sort(
                 key=lambda x: (
+                    x["RankingScore"],
                     x["Wins"],
-                    x["WinPercentage"],
                     x["Matches"]
                 ),
                 reverse=True
             )
 
-            # 8. Samlet statistik
+            # =====================================================
+            # 9. SAMLET STATISTIK
+            # =====================================================
+
             statistics = {
                 "TotalMatches": len(matches),
                 "TotalPlayers": len(total_players),
@@ -5560,7 +5797,10 @@ def get_scoreboard(token: str):
                 "MatchesPerCourt": list(court_stats.values())
             }
 
-            # 9. Returner scoreboard
+            # =====================================================
+            # 10. RETURNER SCOREBOARD
+            # =====================================================
+
             return {
                 "club": club,
                 "courts": courts,
@@ -5571,8 +5811,6 @@ def get_scoreboard(token: str):
 
     finally:
         conn.close()
-
-
 
 
 
