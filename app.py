@@ -5296,6 +5296,7 @@ def get_club(token: str):
 
 
 
+
 @app.get("/api/scoreboard/{token}")
 def get_scoreboard(token: str):
     conn = get_conn()
@@ -5570,6 +5571,7 @@ def get_scoreboard(token: str):
 
     finally:
         conn.close()
+
 
 
 
