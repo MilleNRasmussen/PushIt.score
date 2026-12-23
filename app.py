@@ -5298,6 +5298,7 @@ def get_club(token: str):
 
 
 
+
 @app.get("/api/scoreboard/{token}")
 def get_scoreboard(token: str):
     conn = get_conn()
@@ -5419,10 +5420,12 @@ def get_scoreboard(token: str):
                         mp.PlayerNumber,
                         u.ID AS PlayerID,
                         u.Navn AS PlayerName,
+
                         COALESCE(
-                            NULLIF(u.AvatarR2CloudFlare, ''),
-                            CONCAT('/avatars/', u.ID, '.png')
+                            NULLIF(TRIM(u.AvatarR2CloudFlare), ''),
+                            '/avatars/default.png'
                         ) AS Avatar
+
                     FROM MatchPlayers mp
                     LEFT JOIN Users u
                         ON u.ID = mp.PlayerID
@@ -5432,8 +5435,7 @@ def get_scoreboard(token: str):
 
                 players = cursor.fetchall()
 
-                # Tilføj både Avatar og avatar
-                # Så frontend kan bruge lille eller stort A
+                # Sørg for både stort og lille feltnavn
                 for player in players:
                     player["avatar"] = player["Avatar"]
 
@@ -5769,7 +5771,6 @@ def get_scoreboard(token: str):
 
                 player_statistics.append(stats)
 
-            # Sorter efter vægtet ranking score
             player_statistics.sort(
                 key=lambda x: (
                     x["RankingScore"],
@@ -5805,6 +5806,7 @@ def get_scoreboard(token: str):
 
     finally:
         conn.close()
+
 
 
 
