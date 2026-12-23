@@ -5295,6 +5295,7 @@ def get_club(token: str):
 
 
 
+
 @app.get("/api/scoreboard/{token}")
 def get_scoreboard(token: str):
     conn = get_conn()
@@ -5379,15 +5380,18 @@ def get_scoreboard(token: str):
 
             matches = cursor.fetchall()
 
-            # Samlet statistik
+            # 4. Samlet statistik
             total_players = set()
             home_wins = 0
             away_wins = 0
 
-            # 4. Hent spillere og sætresultater
+            # Individuel spillerstatistik
+            player_stats = {}
+
+            # 5. Gennemgå alle kampe
             for match in matches:
 
-                # Spillere
+                # Hent spillere
                 cursor.execute("""
                     SELECT
                         mp.PlayerNumber,
@@ -5421,12 +5425,7 @@ def get_scoreboard(token: str):
                         if p["PlayerNumber"] in (3, 4)
                     ]
 
-                # Unikke spillere
-                for player in players:
-                    if player["PlayerID"] is not None:
-                        total_players.add(player["PlayerID"])
-
-                # Banen for kampen
+                # Find banen
                 match["CourtName"] = next(
                     (
                         court["CourtName"]
@@ -5436,7 +5435,7 @@ def get_scoreboard(token: str):
                     None
                 )
 
-                # Sætresultater
+                # Hent sætresultater
                 cursor.execute("""
                     SELECT
                         SetNo,
@@ -5463,17 +5462,19 @@ def get_scoreboard(token: str):
                 match["HomeSetsWon"] = home_sets
                 match["AwaySetsWon"] = away_sets
 
-                # Afgør kampens vinder
+                # Find kampens vinder
                 if home_sets > away_sets:
-                    match["Winner"] = "Home"
+                    winner = "Home"
                     home_wins += 1
 
                 elif away_sets > home_sets:
-                    match["Winner"] = "Away"
+                    winner = "Away"
                     away_wins += 1
 
                 else:
-                    match["Winner"] = None
+                    winner = None
+
+                match["Winner"] = winner
 
                 # Statistik pr. bane
                 court_token = match["PublicToken"]
@@ -5481,13 +5482,75 @@ def get_scoreboard(token: str):
                 if court_token in court_stats:
                     court_stats[court_token]["TotalMatches"] += 1
 
-                    if match["Winner"] == "Home":
+                    if winner == "Home":
                         court_stats[court_token]["HomeWins"] += 1
 
-                    elif match["Winner"] == "Away":
+                    elif winner == "Away":
                         court_stats[court_token]["AwayWins"] += 1
 
-            # 5. Samlet statistik
+                # 6. Individuel spillerstatistik
+                for player in players:
+
+                    player_id = player["PlayerID"]
+
+                    if player_id is None:
+                        continue
+
+                    total_players.add(player_id)
+
+                    if player_id not in player_stats:
+                        player_stats[player_id] = {
+                            "PlayerID": player_id,
+                            "PlayerName": player["PlayerName"],
+                            "Avatar": player["Avatar"],
+                            "Matches": 0,
+                            "Wins": 0,
+                            "Losses": 0
+                        }
+
+                    stats = player_stats[player_id]
+                    stats["Matches"] += 1
+
+                    player_number = player["PlayerNumber"]
+
+                    if winner == "Home" and player_number in (1, 2):
+                        stats["Wins"] += 1
+
+                    elif winner == "Away" and player_number in (3, 4):
+                        stats["Wins"] += 1
+
+                    elif winner == "Home" and player_number in (3, 4):
+                        stats["Losses"] += 1
+
+                    elif winner == "Away" and player_number in (1, 2):
+                        stats["Losses"] += 1
+
+            # 7. Beregn sejrsprocent
+            player_statistics = []
+
+            for stats in player_stats.values():
+
+                if stats["Matches"] > 0:
+                    stats["WinPercentage"] = round(
+                        stats["Wins"] / stats["Matches"] * 100,
+                        1
+                    )
+                else:
+                    stats["WinPercentage"] = 0
+
+                player_statistics.append(stats)
+
+            # Sorter efter antal sejre
+            player_statistics.sort(
+                key=lambda x: (
+                    x["Wins"],
+                    x["WinPercentage"],
+                    x["Matches"]
+                ),
+                reverse=True
+            )
+
+            # 8. Samlet statistik
             statistics = {
                 "TotalMatches": len(matches),
                 "TotalPlayers": len(total_players),
@@ -5496,16 +5559,18 @@ def get_scoreboard(token: str):
                 "MatchesPerCourt": list(court_stats.values())
             }
 
-            # 6. Returner scoreboard
+            # 9. Returner scoreboard
             return {
                 "club": club,
                 "courts": courts,
                 "statistics": statistics,
+                "playerStatistics": player_statistics,
                 "matches": matches
             }
 
     finally:
         conn.close()
+
 
 
 
