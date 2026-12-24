@@ -519,24 +519,39 @@ async def create_user(
                 detail="En eller flere grupper findes ikke"
             )
 
+      
         if not is_super_admin:
-            if not admin_club_ids:
-                raise HTTPException(
-                    status_code=403,
-                    detail="Administratoradgang kræves"
+
+            # Club Admin må vælge egne selvstændige grupper
+            # samt grupper tilknyttet egne organisationer.
+
+            access_conditions = [
+                "pg.CreatedByUserID = %s"
+            ]
+
+            access_params = [
+                user["user_id"]
+            ]
+
+            # Tilføj adgang til organisationernes grupper,
+            # hvis administratoren har organisationer.
+            if admin_club_ids:
+                access_conditions.append(
+                    f"cc.ClubID IN ({','.join(['%s'] * len(admin_club_ids))})"
                 )
+                access_params.extend(admin_club_ids)
 
             cur.execute(f"""
                 SELECT pg.ID
                 FROM PlayerGroups pg
-                JOIN CustomerClub cc
+                LEFT JOIN CustomerClub cc
                     ON cc.ID = pg.ClubID
                 WHERE pg.ID IN ({placeholders})
-                  AND cc.ClubID IN ({",".join(["%s"] * len(admin_club_ids))})
-            """, tuple(selected_group_ids) + tuple(admin_club_ids))
+                  AND (
+                      {" OR ".join(access_conditions)}
+                  )
+            """, tuple(selected_group_ids) + tuple(access_params))
 
-
-            
             authorized_groups = {
                 row["ID"] for row in cur.fetchall()
             }
@@ -546,6 +561,11 @@ async def create_user(
                     status_code=403,
                     detail="Du har ikke adgang til alle valgte grupper"
                 )
+
+
+
+            
+          
 
         cur.execute(
             "INSERT INTO Users (Navn, Email) VALUES (%s, %s)",
@@ -3176,74 +3196,98 @@ def recent_matches(player_id: int = None):
 
 
 
-@app.get("/player-groups/{group_id}/matches")
-def get_group_matches(group_id: int):
+
+@app.post("/player-groups")
+def create_player_group(
+    data: PlayerGroupCreate,
+    authorization: str | None = Header(default=None)
+):
     conn = get_conn()
     cur = conn.cursor()
 
     try:
-        # Hent alle medlemmer af gruppen
-        cur.execute("""
-            SELECT PlayerID
-            FROM PlayerGroupMembers
-            WHERE GroupID = %s
-        """, (group_id,))
+        user = get_current_user(authorization)
 
-        members = cur.fetchall()
-        group_player_ids = {
-            int(member["PlayerID"])
-            for member in members
+        created_by_user_id = None
+
+        if data.club_id is None:
+            # Selvstændig gruppe eller global gruppe.
+            if user["global_role"] == "SUPER_ADMIN":
+                # Super Admin opretter en global gruppe.
+                created_by_user_id = None
+
+            elif any(
+                club["role"] == "CLUB_ADMIN"
+                for club in user["clubs"]
+            ):
+                # Club Admin opretter sin egen selvstændige gruppe.
+                created_by_user_id = user["user_id"]
+
+            else:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Du har ikke adgang til at oprette grupper"
+                )
+
+        else:
+            # Eksisterende QR-/klubgruppe.
+            if user["global_role"] != "SUPER_ADMIN":
+
+                # club_id er QR-ID.
+                cur.execute("""
+                    SELECT ClubID
+                    FROM CustomerClub
+                    WHERE ID = %s
+                    LIMIT 1
+                """, (data.club_id,))
+
+                qr_club = cur.fetchone()
+
+                if not qr_club:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="QR club not found"
+                    )
+
+                require_club_admin(
+                    authorization,
+                    qr_club["ClubID"]
+                )
+
+        cur.execute("""
+            INSERT INTO PlayerGroups
+            (
+                Name,
+                ClubID,
+                CreatedByUserID
+            )
+            VALUES (%s, %s, %s)
+        """, (
+            data.name,
+            data.club_id,
+            created_by_user_id
+        ))
+
+        conn.commit()
+
+        return {
+            "id": cur.lastrowid,
+            "success": True
         }
 
+    except HTTPException:
+        conn.rollback()
+        raise
+
     except Exception as e:
-        print("ERROR get_group_matches:", e, flush=True)
-        return {"error": str(e)}
+        conn.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
 
     finally:
         conn.close()
-
-    # Ingen medlemmer = ingen kampe
-    if not group_player_ids:
-        return []
-
-    # Hent kampe for gruppens medlemmer
-    matches_by_id = {}
-
-    for player_id in group_player_ids:
-        player_matches = recent_matches(player_id)
-
-        if not isinstance(player_matches, list):
-            continue
-
-        for match in player_matches:
-            matches_by_id[match["id"]] = match
-
-    # Behold kun kampe, hvor ALLE deltagere er gruppemedlemmer
-    group_matches = []
-
-    for match in matches_by_id.values():
-        players = (
-            match.get("homePlayers", [])
-            + match.get("awayPlayers", [])
-        )
-
-        match_player_ids = {
-            int(player["playerid"])
-            for player in players
-            if player.get("playerid") is not None
-        }
-
-        # Kampen skal have deltagere, og alle skal være i gruppen
-        if match_player_ids and match_player_ids.issubset(group_player_ids):
-            group_matches.append(match)
-
-    # Nyeste kampe først
-    return sorted(
-        group_matches,
-        key=lambda match: match["id"],
-        reverse=True
-    )
-
 
 
 
@@ -4541,9 +4585,20 @@ def get_player_groups(
                 """)
 
         # CLUB_ADMIN kan kun se grupper i egne organisationer.
-        elif admin_club_ids:
+
+
+
+
+        # CLUB_ADMIN kan se egne selvstændige grupper
+        # samt grupper fra egne organisationer.
+        elif any(
+            club["role"] == "CLUB_ADMIN"
+            for club in user["clubs"]
+        ):
+
             if club_id is not None:
-                # club_id er et QR-ID. Find organisationen bag QR-koden.
+                # club_id er et QR-ID.
+                # Kontroller at QR-koden tilhører administratorens organisation.
                 cur.execute("""
                     SELECT ClubID
                     FROM CustomerClub
@@ -4556,7 +4611,7 @@ def get_player_groups(
                 if not qr_club or qr_club["ClubID"] not in admin_club_ids:
                     return []
 
-                # Hent grupper til det konkrete QR-ID.
+                # Ved specifikt QR-filter vises kun grupper til dette QR-ID.
                 cur.execute("""
                     SELECT ID, Name, ClubID
                     FROM PlayerGroups
@@ -4565,20 +4620,45 @@ def get_player_groups(
                 """, (club_id,))
 
             else:
-                # Hent grupper fra alle QR-koder i organisationerne.
-                placeholders = ",".join(["%s"] * len(admin_club_ids))
+                conditions = [
+                    "pg.CreatedByUserID = %s"
+                ]
+                params = [user["user_id"]]
+
+                if admin_club_ids:
+                    placeholders = ",".join(
+                        ["%s"] * len(admin_club_ids)
+                    )
+
+                    conditions.append(f"""
+                        pg.ClubID IN (
+                            SELECT cc.ID
+                            FROM CustomerClub cc
+                            WHERE cc.ClubID IN ({placeholders})
+                        )
+                    """)
+
+                    params.extend(admin_club_ids)
 
                 cur.execute(f"""
-                    SELECT
+                    SELECT DISTINCT
                         pg.ID,
                         pg.Name,
                         pg.ClubID
                     FROM PlayerGroups pg
-                    JOIN CustomerClub cc
-                        ON cc.ID = pg.ClubID
-                    WHERE cc.ClubID IN ({placeholders})
+                    WHERE {" OR ".join(conditions)}
                     ORDER BY pg.Name
-                """, tuple(admin_club_ids))
+                """, tuple(params))
+
+
+
+
+
+
+
+
+
+        
 
         # Almindelige brugere ser kun egne grupper.
         else:
@@ -4698,25 +4778,19 @@ def create_player_group(
 
 
 
+
 def authorize_group_access(
     cur,
     authorization: str | None,
     group_id: int
 ):
-    """
-    Kontrollerer adgang til en gruppe.
-
-    SUPER_ADMIN har adgang til alle grupper.
-    CLUB_ADMIN har kun adgang til grupper i egne organisationer.
-    PlayerGroups.ClubID er et CustomerClub-ID (QR-ID).
-    """
-
     user = get_current_user(authorization)
 
     cur.execute("""
         SELECT
             pg.ID,
             pg.ClubID,
+            pg.CreatedByUserID,
             cc.ClubID AS OrganizationID
         FROM PlayerGroups pg
         LEFT JOIN CustomerClub cc
@@ -4733,25 +4807,36 @@ def authorize_group_access(
             detail="Group not found"
         )
 
-    # SUPER_ADMIN har adgang til alle grupper.
+    # Super Admin har adgang til alle grupper.
     if user["global_role"] == "SUPER_ADMIN":
         return user, group
 
-    # Globale grupper kan kun administreres af SUPER_ADMIN.
+    # Selvstændig gruppe.
     if group["ClubID"] is None:
-        raise HTTPException(
-            status_code=403,
-            detail="Only SUPER_ADMIN can manage global groups"
-        )
 
-    # Organisationen findes ikke.
+        # Global gruppe: CreatedByUserID er NULL.
+        if group["CreatedByUserID"] is None:
+            raise HTTPException(
+                status_code=403,
+                detail="Only SUPER_ADMIN can manage global groups"
+            )
+
+        # Selvstændig gruppe: kun ejeren.
+        if group["CreatedByUserID"] != user["user_id"]:
+            raise HTTPException(
+                status_code=403,
+                detail="You do not have administrator access to this group"
+            )
+
+        return user, group
+
+    # Eksisterende klub-/QR-gruppe.
     if group["OrganizationID"] is None:
         raise HTTPException(
             status_code=403,
             detail="Group is not linked to an organisation"
         )
 
-    # Sammenlign organisationens ID med brugerens rettigheder.
     is_club_admin = any(
         club["club_id"] == group["OrganizationID"]
         and club["role"] == "CLUB_ADMIN"
@@ -4765,6 +4850,14 @@ def authorize_group_access(
         )
 
     return user, group
+
+
+
+
+
+
+
+
 
 
 class PlayerGroupUpdate(BaseModel):
@@ -4863,6 +4956,9 @@ class PlayerGroupMember(BaseModel):
 
 
 
+
+
+
 @app.get("/users/{user_id}/groups")
 def get_user_groups(
     user_id: int,
@@ -4877,10 +4973,7 @@ def get_user_groups(
         # Brugeren må altid se sine egne grupper.
         if user_id == user["user_id"]:
             cur.execute("""
-                SELECT
-                    pg.ID,
-                    pg.Name,
-                    pg.ClubID
+                SELECT pg.ID, pg.Name, pg.ClubID
                 FROM PlayerGroupMembers pgm
                 JOIN PlayerGroups pg
                     ON pg.ID = pgm.GroupID
@@ -4890,13 +4983,10 @@ def get_user_groups(
 
             return cur.fetchall()
 
-        # SUPER_ADMIN må se alle brugeres grupper.
+        # Super Admin må se alle brugeres grupper.
         if user["global_role"] == "SUPER_ADMIN":
             cur.execute("""
-                SELECT
-                    pg.ID,
-                    pg.Name,
-                    pg.ClubID
+                SELECT pg.ID, pg.Name, pg.ClubID
                 FROM PlayerGroupMembers pgm
                 JOIN PlayerGroups pg
                     ON pg.ID = pgm.GroupID
@@ -4906,42 +4996,55 @@ def get_user_groups(
 
             return cur.fetchall()
 
-        # Find organisationer, hvor brugeren er CLUB_ADMIN.
         admin_club_ids = [
             club["club_id"]
             for club in user["clubs"]
             if club["role"] == "CLUB_ADMIN"
         ]
 
-        if not admin_club_ids:
+        conditions = ["pg.CreatedByUserID = %s"]
+        params = [user_id, user["user_id"]]
+
+        if admin_club_ids:
+            placeholders = ",".join(["%s"] * len(admin_club_ids))
+            conditions.append(f"""
+                pg.ClubID IN (
+                    SELECT cc.ID
+                    FROM CustomerClub cc
+                    WHERE cc.ClubID IN ({placeholders})
+                )
+            """)
+            params.extend(admin_club_ids)
+
+        if not any(
+            club["role"] == "CLUB_ADMIN"
+            for club in user["clubs"]
+        ):
             raise HTTPException(
                 status_code=403,
                 detail="You do not have permission to view this player's groups"
             )
 
-        placeholders = ",".join(["%s"] * len(admin_club_ids))
-
-        # PlayerGroups.ClubID er QR-ID.
-        # CustomerClub.ClubID er organisations-ID.
         cur.execute(f"""
-            SELECT
+            SELECT DISTINCT
                 pg.ID,
                 pg.Name,
                 pg.ClubID
             FROM PlayerGroupMembers pgm
             JOIN PlayerGroups pg
                 ON pg.ID = pgm.GroupID
-            JOIN CustomerClub cc
-                ON cc.ID = pg.ClubID
             WHERE pgm.PlayerID = %s
-              AND cc.ClubID IN ({placeholders})
+              AND ({" OR ".join(conditions)})
             ORDER BY pg.Name
-        """, [user_id] + admin_club_ids)
+        """, tuple(params))
 
         return cur.fetchall()
 
     finally:
         conn.close()
+
+
+
 
 
 
