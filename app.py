@@ -3194,7 +3194,9 @@ def recent_matches(player_id: int = None):
         conn.close()
 
 
-
+class PlayerGroupCreate(BaseModel):
+    name: str
+    club_id: int | None = None
 
 
 @app.post("/player-groups")
@@ -4689,91 +4691,9 @@ def get_player_groups(
 
 
 
-class PlayerGroupCreate(BaseModel):
-    name: str
-    club_id: int | None = None
 
 
 
-
-
-@app.post("/player-groups")
-def create_player_group(
-    data: PlayerGroupCreate,
-    authorization: str | None = Header(default=None)
-):
-    conn = get_conn()
-    cur = conn.cursor()
-
-    try:
-        if data.club_id is None:
-            # Globale grupper må kun oprettes af SUPER_ADMIN.
-            require_super_admin(authorization)
-
-        else:
-            # SUPER_ADMIN må oprette grupper på alle QR-koder.
-            user = get_current_user(authorization)
-
-            if user["global_role"] != "SUPER_ADMIN":
-                # data.club_id er QR-ID.
-                # Find organisationen bag QR-koden.
-                cur.execute("""
-                    SELECT ClubID
-                    FROM CustomerClub
-                    WHERE ID = %s
-                    LIMIT 1
-                """, (data.club_id,))
-
-                qr_club = cur.fetchone()
-
-                if not qr_club:
-                    raise HTTPException(
-                        status_code=404,
-                        detail="QR club not found"
-                    )
-
-                # require_club_admin forventer organisations-ID.
-                require_club_admin(
-                    authorization,
-                    qr_club["ClubID"]
-                )
-
-        cur.execute("""
-            INSERT INTO PlayerGroups
-            (
-                Name,
-                ClubID
-            )
-            VALUES
-            (
-                %s,
-                %s
-            )
-        """, (
-            data.name,
-            data.club_id
-        ))
-
-        conn.commit()
-
-        return {
-            "id": cur.lastrowid,
-            "success": True
-        }
-
-    except HTTPException:
-        conn.rollback()
-        raise
-
-    except Exception as e:
-        conn.rollback()
-        raise HTTPException(
-            status_code=500,
-            detail=str(e)
-        )
-
-    finally:
-        conn.close()
 
 
 
