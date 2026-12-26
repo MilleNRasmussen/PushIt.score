@@ -2811,6 +2811,7 @@ async def webhook_point(request: Request):
 
 
 
+
 # ---------- DELETE POINT ----------
 @app.post("/webhook_delete_point")
 async def webhook_delete_point(request: Request):
@@ -2858,11 +2859,27 @@ async def webhook_delete_point(request: Request):
         print("ENDPOINT: DELETE", flush=True)
         print("MATCH:", data["match_id"], flush=True)
 
-        # Al logik flyttes til SQL
-        cur.callproc(
-            "SP_DeleteLastPointPadel",
-            (button_id,)
-        )
+        # Find kampens sportsgren
+        cur.execute("""
+            SELECT MatchTypeID
+            FROM MatchHeader
+            WHERE ID = %s
+            LIMIT 1
+        """, (data["match_id"],))
+
+        match_type = cur.fetchone()
+
+        # Vælg sletteprocedure
+        if match_type and int(match_type["MatchTypeID"] or 0) == 6:
+            cur.callproc(
+                "SP_DeleteLastPointBordTennis",
+                (button_id,)
+            )
+        else:
+            cur.callproc(
+                "SP_DeleteLastPointPadel",
+                (button_id,)
+            )
 
         conn.commit()
 
@@ -2875,6 +2892,7 @@ async def webhook_delete_point(request: Request):
 
     finally:
         conn.close()
+
 
 
 
