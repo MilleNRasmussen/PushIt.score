@@ -113,6 +113,111 @@ def check_match_completed(cur, match_id):
 
 
 
+def get_match_rating_scopes(cur, match_id):
+    """
+    Returnerer alle relevante rating-scopes for en kamp.
+
+    GLOBAL:
+        Alle kampe.
+
+    SPORT:
+        Kampe med en gyldig MatchTypeID.
+
+    GROUP:
+        Kampe hvor samtlige spillere er medlemmer af gruppen.
+
+    GROUP_SPORT:
+        Samme gruppemedlemskab, opdelt pr. sportsgren.
+    """
+
+    # Hent kampens MatchTypeID
+    cur.execute("""
+        SELECT MatchTypeID
+        FROM MatchHeader
+        WHERE ID = %s
+        LIMIT 1
+    """, (match_id,))
+
+    match = cur.fetchone()
+
+    if not match:
+        return []
+
+    match_type_id = int(match["MatchTypeID"] or 0)
+
+    # Alle kampe tæller med i global rating
+    scopes = [
+        {
+            "ScopeType": "GLOBAL",
+            "GroupID": 0,
+            "MatchTypeID": 0
+        }
+    ]
+
+    # Kontrollér om sportsgrenen findes
+    cur.execute("""
+        SELECT ID
+        FROM MatchType
+        WHERE ID = %s
+        LIMIT 1
+    """, (match_type_id,))
+
+    valid_sport = match_type_id > 0 and cur.fetchone() is not None
+
+    if valid_sport:
+        scopes.append({
+            "ScopeType": "SPORT",
+            "GroupID": 0,
+            "MatchTypeID": match_type_id
+        })
+
+    # Find antal unikke spillere i kampen
+    cur.execute("""
+        SELECT COUNT(DISTINCT PlayerID) AS PlayerCount
+        FROM MatchPlayers
+        WHERE MatchID = %s
+    """, (match_id,))
+
+    player_count = int(cur.fetchone()["PlayerCount"])
+
+    if player_count == 0:
+        return scopes
+
+    # Find grupper hvor alle kampens spillere er medlemmer
+    cur.execute("""
+        SELECT pgm.GroupID
+        FROM MatchPlayers mp
+        JOIN PlayerGroupMembers pgm
+            ON pgm.PlayerID = mp.PlayerID
+        WHERE mp.MatchID = %s
+        GROUP BY pgm.GroupID
+        HAVING COUNT(DISTINCT mp.PlayerID) = %s
+    """, (match_id, player_count))
+
+    group_ids = [
+        int(row["GroupID"])
+        for row in cur.fetchall()
+    ]
+
+    for group_id in group_ids:
+
+        # Generel grupperating
+        scopes.append({
+            "ScopeType": "GROUP",
+            "GroupID": group_id,
+            "MatchTypeID": 0
+        })
+
+        # Grupperating for den konkrete sportsgren
+        if valid_sport:
+            scopes.append({
+                "ScopeType": "GROUP_SPORT",
+                "GroupID": group_id,
+                "MatchTypeID": match_type_id
+            })
+
+    return scopes
+
 
 
 # ---------- MODELS ----------
