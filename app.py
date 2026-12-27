@@ -911,6 +911,117 @@ def send_match_notification(match_id, player_names):
         print(f"Match notification failed: {e}")
 
 
+
+
+
+
+def send_match_completed_notification(cur, match_id):
+    try:
+        api_key = os.getenv("RESEND_API_KEY")
+
+        if not api_key:
+            print("MATCH COMPLETION EMAIL: Missing RESEND_API_KEY", flush=True)
+            return
+
+        resend.api_key = api_key
+
+        # Find kampens spillere og deres personlige, verificerede e-mail
+        cur.execute("""
+            SELECT
+                u.ID AS PlayerID,
+                u.Navn AS PlayerName,
+                (
+                    SELECT ue.Email
+                    FROM UserAccounts ua
+                    JOIN UserEmails ue
+                        ON ue.UserAccountID = ua.ID
+                    WHERE ua.UserID = u.ID
+                      AND ue.EmailType = 'PERSONAL'
+                      AND ue.IsVerified = 1
+                    ORDER BY ue.IsPrimary DESC, ue.ID DESC
+                    LIMIT 1
+                ) AS Email
+            FROM MatchPlayers mp
+            JOIN Users u
+                ON u.ID = mp.PlayerID
+            WHERE mp.MatchID = %s
+              AND u.MatchEmailNotifications = 1
+        """, (match_id,))
+
+        players = cur.fetchall()
+
+        match_url = (
+            f"https://pushit.games/player_stats"
+            f"?matchId={match_id}&tab=sets&shared=1"
+        )
+
+        sent_count = 0
+
+        for player in players:
+            email = player["Email"]
+
+            # Spring over spillere uden verificeret personlig e-mail
+            if not email:
+                continue
+
+            name = str(player["PlayerName"])
+            safe_name = (
+                name.replace("&", "&amp;")
+                    .replace("<", "&lt;")
+                    .replace(">", "&gt;")
+                    .replace('"', "&quot;")
+                    .replace("'", "&#x27;")
+            )
+
+            try:
+                resend.Emails.send({
+                    "from": "PushIT <kampe@pushit.games>",
+                    "to": [email],
+                    "subject": f"Kampen er afsluttet – PushIT #{match_id}",
+                    "html": f"""
+                        <h2>Kampen er afsluttet!</h2>
+                        <p>Hej {safe_name}</p>
+                        <p>Din kamp på PushIT er nu afsluttet.</p>
+                        <p>
+                            <a href="{match_url}">
+                                Se kampens resultat
+                            </a>
+                        </p>
+                    """
+                })
+
+                sent_count += 1
+
+                print(
+                    f"MATCH COMPLETION EMAIL SENT: {email}",
+                    flush=True
+                )
+
+            except Exception as e:
+                print(
+                    f"MATCH COMPLETION EMAIL FAILED for {email}: {e}",
+                    flush=True
+                )
+
+        print(
+            f"MATCH COMPLETION EMAILS: {sent_count} sent for match {match_id}",
+            flush=True
+        )
+
+    except Exception as e:
+        print(
+            f"MATCH COMPLETION NOTIFICATION ERROR: {e}",
+            flush=True
+        )
+
+
+
+
+
+
+
+
+
 # ---------- CREATE MATCH ----------
 @app.post("/MatchHeaderInsert/")
 async def create_match(data: MatchCreate):
@@ -2785,13 +2896,33 @@ async def webhook_point(request: Request):
                 )
             )
 
-            check_match_completed(cur, data["match_id"])
-            
+
+
+            # Kontroller om kampen netop er afsluttet
+            match_completed = check_match_completed(
+                cur,
+                data["match_id"]
+            )
+
+            # Gem resultatet først
             conn.commit()
+
+            # Send mail kun ved den første sportslige afslutning
+            if match_completed:
+                send_match_completed_notification(
+                    cur,
+                    data["match_id"]
+                )
 
             return {
                 "status": "ok"
             }
+
+
+
+
+
+
 
         # =====================================
         # 2. FINDES KNAPPEN PÅ EN BRUGER?
