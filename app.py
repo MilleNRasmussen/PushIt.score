@@ -74,6 +74,8 @@ def get_conn():
     )
 
 
+
+
 def check_match_completed(cur, match_id):
 
     cur.execute("""
@@ -91,7 +93,7 @@ def check_match_completed(cur, match_id):
     match = cur.fetchone()
 
     if not match:
-        return
+        return False
 
     # NULL betyder best-of-3
     match_set = match["MatchSet"] or 3
@@ -108,8 +110,16 @@ def check_match_completed(cur, match_id):
         UPDATE MatchHeader
         SET IsCompleted = %s
         WHERE ID = %s
-          AND IsCompleted <> %s
+          AND COALESCE(IsCompleted, 0) <> %s
     """, (is_completed, match_id, is_completed))
+
+    # Returnerer True kun første gang kampen afsluttes
+    return is_completed == 1 and cur.rowcount == 1
+
+
+
+
+
 
 
 
