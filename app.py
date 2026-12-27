@@ -543,6 +543,7 @@ def update_my_profile(
     cur = conn.cursor()
 
     try:
+        # Opdater navn, hvis det er sendt med
         if data.name is not None:
             name = data.name.strip()
 
@@ -564,6 +565,7 @@ def update_my_profile(
                 WHERE ID = %s
             """, (name, user["user_id"]))
 
+        # Opdater mailindstilling, hvis den er sendt med
         if data.match_email_notifications is not None:
             cur.execute("""
                 UPDATE Users
@@ -576,18 +578,34 @@ def update_my_profile(
 
         conn.commit()
 
+        # Hent den aktuelle værdi
+        cur.execute("""
+            SELECT
+                Navn AS name,
+                MatchEmailNotifications AS match_email_notifications
+            FROM Users
+            WHERE ID = %s
+            LIMIT 1
+        """, (user["user_id"],))
+
+        profile = cur.fetchone()
+
         return {
             "status": "ok",
-            "name": data.name.strip() if data.name is not None else None,
-            "match_email_notifications": data.match_email_notifications
+            "name": profile["name"],
+            "match_email_notifications": bool(
+                profile["match_email_notifications"]
+            )
         }
 
     except HTTPException:
         conn.rollback()
         raise
 
-    except Exception:
+    except Exception as e:
         conn.rollback()
+        print("PROFILE UPDATE ERROR:", str(e), flush=True)
+
         raise HTTPException(
             status_code=500,
             detail="Kunne ikke opdatere profil"
@@ -595,8 +613,6 @@ def update_my_profile(
 
     finally:
         conn.close()
-
-
 
 
 
