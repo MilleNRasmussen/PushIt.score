@@ -6,6 +6,7 @@ import asyncio
 import time
 import boto3
 import secrets
+import html
 from fastapi import FastAPI, Request, UploadFile, File, Form, Header, HTTPException 
 from typing import List, Optional
 from pydantic import BaseModel
@@ -915,104 +916,120 @@ def send_match_notification(match_id, player_names):
 
 
 
-def send_match_completed_notification(cur, match_id):
+
+
+
+
+
+def send_match_completed_notification(match_id):
+    conn = None
+
     try:
         api_key = os.getenv("RESEND_API_KEY")
 
         if not api_key:
-            print("MATCH COMPLETION EMAIL: Missing RESEND_API_KEY", flush=True)
-            return
+            raise RuntimeError("RESEND_API_KEY is missing")
 
-        resend.api_key = api_key
+        conn = get_conn()
+        cur = conn.cursor()
 
-        # Find kampens spillere og deres personlige, verificerede e-mail
         cur.execute("""
-            SELECT
-                u.ID AS PlayerID,
+            SELECT DISTINCT
+                u.ID AS UserID,
                 u.Navn AS PlayerName,
-                (
-                    SELECT ue.Email
-                    FROM UserAccounts ua
-                    JOIN UserEmails ue
-                        ON ue.UserAccountID = ua.ID
-                    WHERE ua.UserID = u.ID
-                      AND ue.EmailType = 'PERSONAL'
-                      AND ue.IsVerified = 1
-                    ORDER BY ue.IsPrimary DESC, ue.ID DESC
-                    LIMIT 1
-                ) AS Email
+                ue.Email
             FROM MatchPlayers mp
             JOIN Users u
                 ON u.ID = mp.PlayerID
+            JOIN UserAccounts ua
+                ON ua.UserID = u.ID
+               AND ua.IsActive = 1
+            JOIN UserEmails ue
+                ON ue.UserAccountID = ua.ID
+               AND ue.IsVerified = 1
+               AND ue.IsPrimary = 1
             WHERE mp.MatchID = %s
               AND u.MatchEmailNotifications = 1
         """, (match_id,))
 
         players = cur.fetchall()
 
-        match_url = (
-            f"https://pushit.games/player_stats"
-            f"?matchId={match_id}&tab=sets&shared=1"
+    except Exception as e:
+        print(
+            f"Could not find match email recipients for match {match_id}: {e}",
+            flush=True
         )
+        return
 
-        sent_count = 0
+    finally:
+        if conn:
+            conn.close()
 
-        for player in players:
-            email = player["Email"]
+    if not players:
+        print(
+            f"No email recipients for completed match {match_id}",
+            flush=True
+        )
+        return
 
-            # Spring over spillere uden verificeret personlig e-mail
-            if not email:
-                continue
+    resend.api_key = api_key
 
-            name = str(player["PlayerName"])
-            safe_name = (
-                name.replace("&", "&amp;")
-                    .replace("<", "&lt;")
-                    .replace(">", "&gt;")
-                    .replace('"', "&quot;")
-                    .replace("'", "&#x27;")
-            )
+    match_url = (
+        f"https://pushit.games/player_stats"
+        f"?matchId={match_id}&tab=sets&shared=1"
+    )
 
-            try:
-                resend.Emails.send({
-                    "from": "PushIT <kampe@pushit.games>",
-                    "to": [email],
-                    "subject": f"Kampen er afsluttet – PushIT #{match_id}",
-                    "html": f"""
-                        <h2>Kampen er afsluttet!</h2>
-                        <p>Hej {safe_name}</p>
-                        <p>Din kamp på PushIT er nu afsluttet.</p>
+    for player in players:
+        try:
+            player_name = html.escape(player["PlayerName"] or "Spiller")
+
+            resend.Emails.send({
+                "from": "PushIT <kampe@pushit.games>",
+                "to": [player["Email"]],
+                "subject": f"Kampen er afsluttet – PushIT #{match_id}",
+                "html": f"""
+                    <div style="font-family: Arial, sans-serif; color: #222;">
+                        <h2>Din kamp er afsluttet!</h2>
+
+                        <p>Hej {player_name}</p>
+
                         <p>
-                            <a href="{match_url}">
+                            En kamp, du deltog i, er nu afsluttet.
+                        </p>
+
+                        <p>
+                            <a href="{match_url}"
+                               style="
+                                   display: inline-block;
+                                   padding: 12px 22px;
+                                   background: #2563eb;
+                                   color: white;
+                                   text-decoration: none;
+                                   border-radius: 6px;
+                               ">
                                 Se kampens resultat
                             </a>
                         </p>
-                    """
-                })
 
-                sent_count += 1
+                        <p>Venlig hilsen<br>PushIT</p>
+                    </div>
+                """
+            })
 
-                print(
-                    f"MATCH COMPLETION EMAIL SENT: {email}",
-                    flush=True
-                )
+            print(
+                f"Match completion email sent to {player['Email']} "
+                f"for match {match_id}",
+                flush=True
+            )
 
-            except Exception as e:
-                print(
-                    f"MATCH COMPLETION EMAIL FAILED for {email}: {e}",
-                    flush=True
-                )
+        except Exception as e:
+            print(
+                f"Match completion email failed for "
+                f"{player['Email']}: {e}",
+                flush=True
+            )
 
-        print(
-            f"MATCH COMPLETION EMAILS: {sent_count} sent for match {match_id}",
-            flush=True
-        )
 
-    except Exception as e:
-        print(
-            f"MATCH COMPLETION NOTIFICATION ERROR: {e}",
-            flush=True
-        )
 
 
 
@@ -2910,7 +2927,6 @@ async def webhook_point(request: Request):
             # Send mail kun ved den første sportslige afslutning
             if match_completed:
                 send_match_completed_notification(
-                    cur,
                     data["match_id"]
                 )
 
