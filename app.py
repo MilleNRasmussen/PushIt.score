@@ -474,10 +474,12 @@ def player_active_match(player_id: int):
 
 
 
+
+
+
 @app.get("/profile/me")
 def get_my_profile(authorization: str | None = Header(default=None)):
 
-    # Find den bruger, der er logget ind
     user = get_current_user(authorization)
 
     conn = get_conn()
@@ -489,7 +491,8 @@ def get_my_profile(authorization: str | None = Header(default=None)):
                 ID AS user_id,
                 Navn AS name,
                 CONCAT('/avatars/', ID, '.png') AS avatar,
-                IF(ButtonID IS NULL, 0, 1) AS has_flic
+                IF(ButtonID IS NULL, 0, 1) AS has_flic,
+                MatchEmailNotifications AS match_email_notifications
             FROM Users
             WHERE ID = %s
             LIMIT 1
@@ -504,11 +507,88 @@ def get_my_profile(authorization: str | None = Header(default=None)):
             )
 
         profile["email"] = user["email"]
+        profile["match_email_notifications"] = bool(
+            profile["match_email_notifications"]
+        )
 
         return profile
 
     finally:
         conn.close()
+
+
+class ProfileUpdate(BaseModel):
+    name: str | None = None
+    match_email_notifications: bool | None = None
+
+
+@app.put("/profile/me")
+def update_my_profile(
+    data: ProfileUpdate,
+    authorization: str | None = Header(default=None)
+):
+    user = get_current_user(authorization)
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        if data.name is not None:
+            name = data.name.strip()
+
+            if not name:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Navn må ikke være tomt"
+                )
+
+            if len(name) > 100:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Navnet må maksimalt være 100 tegn"
+                )
+
+            cur.execute("""
+                UPDATE Users
+                SET Navn = %s
+                WHERE ID = %s
+            """, (name, user["user_id"]))
+
+        if data.match_email_notifications is not None:
+            cur.execute("""
+                UPDATE Users
+                SET MatchEmailNotifications = %s
+                WHERE ID = %s
+            """, (
+                int(data.match_email_notifications),
+                user["user_id"]
+            ))
+
+        conn.commit()
+
+        return {
+            "status": "ok",
+            "name": data.name.strip() if data.name is not None else None,
+            "match_email_notifications": data.match_email_notifications
+        }
+
+    except HTTPException:
+        conn.rollback()
+        raise
+
+    except Exception:
+        conn.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Kunne ikke opdatere profil"
+        )
+
+    finally:
+        conn.close()
+
+
+
+
 
 
 
