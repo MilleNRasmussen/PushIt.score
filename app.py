@@ -3518,6 +3518,91 @@ def recent_matches(player_id: int = None):
         conn.close()
 
 
+
+
+
+
+
+
+@app.get("/player-groups/{group_id}/matches")
+def get_group_matches(group_id: int):
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        # Hent alle medlemmer af gruppen
+        cur.execute("""
+            SELECT PlayerID
+            FROM PlayerGroupMembers
+            WHERE GroupID = %s
+        """, (group_id,))
+
+        members = cur.fetchall()
+
+        group_player_ids = {
+            int(member["PlayerID"])
+            for member in members
+        }
+
+    except Exception as e:
+        print("ERROR get_group_matches:", e, flush=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+    finally:
+        conn.close()
+
+    if not group_player_ids:
+        return []
+
+    matches_by_id = {}
+
+    # Hent kampe for gruppens medlemmer
+    for player_id in group_player_ids:
+        player_matches = recent_matches(player_id)
+
+        if not isinstance(player_matches, list):
+            continue
+
+        for match in player_matches:
+            matches_by_id[match["id"]] = match
+
+    # Behold kun kampe, hvor alle deltagere er gruppemedlemmer
+    group_matches = []
+
+    for match in matches_by_id.values():
+        players = (
+            match.get("homePlayers", [])
+            + match.get("awayPlayers", [])
+        )
+
+        match_player_ids = {
+            int(player["playerid"])
+            for player in players
+            if player.get("playerid") is not None
+        }
+
+        if (
+            match_player_ids
+            and match_player_ids.issubset(group_player_ids)
+        ):
+            group_matches.append(match)
+
+    return sorted(
+        group_matches,
+        key=lambda match: match["id"],
+        reverse=True
+    )
+
+
+
+
+
+
+
+
+
+
+
 class PlayerGroupCreate(BaseModel):
     name: str
     club_id: int | None = None
