@@ -948,6 +948,7 @@ def send_match_completed_notification(match_id):
                 ON ue.UserAccountID = ua.ID
                AND ue.IsVerified = 1
                AND ue.IsPrimary = 1
+               AND ue.EmailType = 'PERSONAL'
             WHERE mp.MatchID = %s
               AND u.MatchEmailNotifications = 1
         """, (match_id,))
