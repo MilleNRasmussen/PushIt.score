@@ -6682,9 +6682,14 @@ def get_group_scoreboard(group_id: int, period: str = "30days"):
             player_statistics.sort(
                 key=lambda x: (
                     x["RankingScore"],
+                    x["ServeHoldPct"] if x["ServeHoldPct"] is not None else -1,
                     x["Wins"],
                     x["Matches"]
                 ),
+
+
+
+            
                 reverse=True
             )
 
