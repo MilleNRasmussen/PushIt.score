@@ -6247,7 +6247,7 @@ def get_scoreboard(token: str):
 
 
 @app.get("/api/group-scoreboard/{group_id}")
-def get_group_scoreboard(group_id: int, period: str = "30days"):
+def get_group_scoreboard(group_id: int, period: str = "30days", sport: str = "all"):
 
     # Kun tilladte perioder
     period_intervals = {
@@ -6304,11 +6304,43 @@ def get_group_scoreboard(group_id: int, period: str = "30days"):
 
             period_sql = ""
 
+           
+            period_sql = ""
+            sport_sql = ""
+            query_params = [group_id]
+
             if interval_days is not None:
                 period_sql = """
                     AND COALESCE(mh.StartedAt, mh.Timestamp)
                         >= DATE_SUB(NOW(), INTERVAL %s DAY)
                 """
+                query_params.append(interval_days)
+
+            if sport == "padel":
+                sport_sql = "AND LOWER(mt.Name) LIKE '%padel%'"
+
+            elif sport == "tennis":
+                sport_sql = """
+                    AND LOWER(mt.Name) LIKE '%tennis%'
+                    AND LOWER(mt.Name) NOT LIKE '%padel%'
+                """
+
+            elif sport == "bordtennis":
+                sport_sql = "AND LOWER(mt.Name) LIKE '%bordtennis%'"
+
+            elif sport != "all":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid sport"
+                )
+
+
+
+
+
+
+
+
 
             query = f"""
                 SELECT
