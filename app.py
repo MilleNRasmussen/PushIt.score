@@ -6371,6 +6371,7 @@ def get_group_scoreboard(group_id: int, period: str = "30days", sport: str = "al
 
                 WHERE mh.IsCompleted = 1
                 {period_sql}
+                {sport_sql}
 
                 GROUP BY
                     mh.ID,
@@ -6396,13 +6397,7 @@ def get_group_scoreboard(group_id: int, period: str = "30days", sport: str = "al
                 ORDER BY COALESCE(mh.FinishedAt, mh.Timestamp) DESC
             """
 
-            if interval_days is not None:
-                cursor.execute(
-                    query,
-                    (group_id, interval_days)
-                )
-            else:
-                cursor.execute(query, (group_id,))
+            cursor.execute(query, tuple(query_params))
 
             matches = cursor.fetchall()
 
