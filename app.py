@@ -6317,16 +6317,16 @@ def get_group_scoreboard(group_id: int, period: str = "30days", sport: str = "al
                 query_params.append(interval_days)
 
             if sport == "padel":
-                sport_sql = "AND LOWER(mt.Name) LIKE '%padel%'"
+                sport_sql = "AND LOWER(mt.Name) LIKE '%%padel%%'"
 
             elif sport == "tennis":
                 sport_sql = """
-                    AND LOWER(mt.Name) LIKE '%tennis%'
-                    AND LOWER(mt.Name) NOT LIKE '%padel%'
+                    AND LOWER(mt.Name) LIKE '%%tennis%%'
+                    AND LOWER(mt.Name) NOT LIKE '%%padel%%'
                 """
 
             elif sport == "bordtennis":
-                sport_sql = "AND LOWER(mt.Name) LIKE '%bordtennis%'"
+                sport_sql = "AND LOWER(mt.Name) LIKE '%%bordtennis%%'"
 
             elif sport != "all":
                 raise HTTPException(
