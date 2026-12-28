@@ -6159,6 +6159,489 @@ def get_scoreboard(token: str):
 
 
 
+
+
+@app.get("/api/group-scoreboard/{group_id}")
+def get_group_scoreboard(group_id: int, period: str = "30days"):
+
+    # Kun tilladte perioder
+    period_intervals = {
+        "30days": 30,
+        "quarter": 90,
+        "halfyear": 180,
+        "year": 365,
+        "always": None
+    }
+
+    if period not in period_intervals:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid period"
+        )
+
+    conn = get_conn()
+
+    try:
+        with conn.cursor() as cursor:
+
+            # -------------------------------------------------
+            # 1. HENT GRUPPEN
+            # -------------------------------------------------
+
+            cursor.execute("""
+                SELECT
+                    ID AS GroupID,
+                    Name AS GroupName
+                FROM PlayerGroups
+                WHERE ID = %s
+                  AND IsActive = 1
+            """, (group_id,))
+
+            group = cursor.fetchone()
+
+            if not group:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Group not found"
+                )
+
+            # -------------------------------------------------
+            # 2. HENT AFSLUTTEDE KAMPE I GRUPPEN
+            #
+            # Alle spillere i kampen skal være medlemmer
+            # på kampdatoen.
+            #
+            # Kun kampe med præcis 2 eller 4 spillere.
+            # -------------------------------------------------
+
+            interval_days = period_intervals[period]
+
+            period_sql = ""
+
+            if interval_days is not None:
+                period_sql = """
+                    AND COALESCE(mh.StartedAt, mh.Timestamp)
+                        >= DATE_SUB(NOW(), INTERVAL %s DAY)
+                """
+
+            query = f"""
+                SELECT
+                    mh.ID AS MatchID,
+                    mh.PublicToken,
+                    mh.Timestamp,
+                    mh.StartedAt,
+                    mh.FinishedAt,
+                    mh.Status,
+                    mh.IsCompleted,
+                    mh.MatchTypeID,
+                    mh.StartingServerMatchPlayerID,
+                    mt.Name AS MatchTypeName
+
+                FROM MatchHeader mh
+
+                LEFT JOIN MatchType mt
+                    ON mt.ID = mh.MatchTypeID
+
+                INNER JOIN MatchPlayers mp
+                    ON mp.MatchID = mh.ID
+
+                LEFT JOIN PlayerGroupMembers pgm
+                    ON pgm.GroupID = %s
+                    AND pgm.PlayerID = CAST(mp.PlayerID AS UNSIGNED)
+                    AND mp.PlayerID REGEXP '^[0-9]+$'
+                    AND pgm.CreatedAt <=
+                        COALESCE(mh.StartedAt, mh.Timestamp)
+
+                WHERE mh.IsCompleted = 1
+                {period_sql}
+
+                GROUP BY
+                    mh.ID,
+                    mh.PublicToken,
+                    mh.Timestamp,
+                    mh.StartedAt,
+                    mh.FinishedAt,
+                    mh.Status,
+                    mh.IsCompleted,
+                    mh.MatchTypeID,
+                    mh.StartingServerMatchPlayerID,
+                    mt.Name
+
+                HAVING
+                    COUNT(mp.ID) IN (2, 4)
+                    AND COUNT(DISTINCT
+                        CASE
+                            WHEN pgm.PlayerID IS NOT NULL
+                            THEN CAST(mp.PlayerID AS UNSIGNED)
+                        END
+                    ) = COUNT(mp.ID)
+
+                ORDER BY COALESCE(mh.FinishedAt, mh.Timestamp) DESC
+            """
+
+            if interval_days is not None:
+                cursor.execute(
+                    query,
+                    (group_id, interval_days)
+                )
+            else:
+                cursor.execute(query, (group_id,))
+
+            matches = cursor.fetchall()
+
+            # -------------------------------------------------
+            # 3. INITIALISER STATISTIK
+            # -------------------------------------------------
+
+            total_players = set()
+            home_wins = 0
+            away_wins = 0
+            player_stats = {}
+
+            # -------------------------------------------------
+            # 4. GENNEMGÅ KAMPENE
+            # -------------------------------------------------
+
+            for match in matches:
+
+                match_id = match["MatchID"]
+
+                # Hent spillere og avatarer
+                cursor.execute("""
+                    SELECT
+                        mp.PlayerNumber,
+                        u.ID AS PlayerID,
+                        u.Navn AS PlayerName,
+                        COALESCE(
+                            NULLIF(TRIM(u.AvatarR2CloudFlare), ''),
+                            '/avatars/default.png'
+                        ) AS Avatar
+                    FROM MatchPlayers mp
+                    LEFT JOIN Users u
+                        ON u.ID = mp.PlayerID
+                    WHERE mp.MatchID = %s
+                    ORDER BY mp.PlayerNumber
+                """, (match_id,))
+
+                players = cursor.fetchall()
+
+                for player in players:
+                    player["avatar"] = player["Avatar"]
+
+                if len(players) == 2:
+                    match["HomePlayers"] = [players[0]]
+                    match["AwayPlayers"] = [players[1]]
+                else:
+                    match["HomePlayers"] = [
+                        p for p in players
+                        if p["PlayerNumber"] in (1, 2)
+                    ]
+
+                    match["AwayPlayers"] = [
+                        p for p in players
+                        if p["PlayerNumber"] in (3, 4)
+                    ]
+
+                # Hent sætresultater
+                cursor.execute("""
+                    SELECT
+                        SetNo,
+                        HomeGames,
+                        AwayGames
+                    FROM MatchSetScore
+                    WHERE MatchHeaderID = %s
+                    ORDER BY SetNo
+                """, (match_id,))
+
+                set_scores = cursor.fetchall()
+                match["SetScores"] = set_scores
+
+                home_sets = 0
+                away_sets = 0
+
+                for score in set_scores:
+                    if score["HomeGames"] > score["AwayGames"]:
+                        home_sets += 1
+                    elif score["AwayGames"] > score["HomeGames"]:
+                        away_sets += 1
+
+                match["HomeSetsWon"] = home_sets
+                match["AwaySetsWon"] = away_sets
+
+                if home_sets > away_sets:
+                    winner = "Home"
+                    home_wins += 1
+                elif away_sets > home_sets:
+                    winner = "Away"
+                    away_wins += 1
+                else:
+                    winner = None
+
+                match["Winner"] = winner
+
+                # ---------------------------------------------
+                # INDIVIDUEL SPILLERSTATISTIK
+                # ---------------------------------------------
+
+                for player in players:
+
+                    if player["PlayerID"] is None:
+                        continue
+
+                    player_id = int(player["PlayerID"])
+                    total_players.add(player_id)
+
+                    if player_id not in player_stats:
+                        player_stats[player_id] = {
+                            "PlayerID": player_id,
+                            "PlayerName": player["PlayerName"],
+                            "Avatar": player["Avatar"],
+                            "avatar": player["avatar"],
+                            "Matches": 0,
+                            "Wins": 0,
+                            "Losses": 0,
+                            "WinPercentage": 0,
+                            "RankingScore": 0,
+                            "ServeGames": 0,
+                            "WonServeGames": 0,
+                            "ServeHoldPct": None
+                        }
+
+                    stats = player_stats[player_id]
+                    stats["Matches"] += 1
+
+                    player_number = int(player["PlayerNumber"])
+
+                    if winner == "Home" and player_number in (1, 2):
+                        stats["Wins"] += 1
+                    elif winner == "Away" and player_number in (3, 4):
+                        stats["Wins"] += 1
+                    elif winner == "Home" and player_number in (3, 4):
+                        stats["Losses"] += 1
+                    elif winner == "Away" and player_number in (1, 2):
+                        stats["Losses"] += 1
+
+                # ---------------------------------------------
+                # SCORE HOLD – SAMME SERVERMOTOR SOM CORPORATE
+                # ---------------------------------------------
+
+                starting_server_id = match["StartingServerMatchPlayerID"]
+
+                if starting_server_id:
+
+                    cursor.execute("""
+                        SELECT
+                            PlayerID,
+                            PlayerNumber
+                        FROM MatchPlayers
+                        WHERE MatchID = %s
+                        ORDER BY PlayerNumber
+                    """, (match_id,))
+
+                    server_players = cursor.fetchall()
+
+                    server_history = debug_padel_server_history(
+                        cursor,
+                        match_id,
+                        server_players,
+                        starting_server_id
+                    )
+
+                    cursor.execute("""
+                        SELECT
+                            ID,
+                            HomeTeamPoint,
+                            AwayTeamPoint,
+                            HomeGame,
+                            AwayGame,
+                            HomeSet,
+                            AwaySet,
+                            ClosedRow
+                        FROM MatchDetailPoint
+                        WHERE MatchHeaderID = %s
+                          AND Deleted = 0
+                        ORDER BY ID
+                    """, (match_id,))
+
+                    history = cursor.fetchall()
+
+                    for i in range(
+                        1,
+                        min(len(history), len(server_history))
+                    ):
+
+                        row = history[i]
+                        previous = history[i - 1]
+
+                        if int(row["ClosedRow"] or 0) != 1:
+                            continue
+
+                        previous_games = (
+                            int(previous["HomeGame"] or 0)
+                            + int(previous["AwayGame"] or 0)
+                        )
+
+                        current_games = (
+                            int(row["HomeGame"] or 0)
+                            + int(row["AwayGame"] or 0)
+                        )
+
+                        previous_home_set = int(
+                            previous["HomeSet"] or 0
+                        )
+                        previous_away_set = int(
+                            previous["AwaySet"] or 0
+                        )
+                        current_home_set = int(
+                            row["HomeSet"] or 0
+                        )
+                        current_away_set = int(
+                            row["AwaySet"] or 0
+                        )
+
+                        same_set = (
+                            previous_home_set == current_home_set
+                            and previous_away_set == current_away_set
+                        )
+
+                        if same_set:
+
+                            if current_games != previous_games + 1:
+                                continue
+
+                            home_won = (
+                                int(row["HomeGame"] or 0)
+                                > int(previous["HomeGame"] or 0)
+                            )
+
+                        else:
+
+                            if current_games != 0:
+                                continue
+
+                            home_won = (
+                                current_home_set > previous_home_set
+                            )
+
+                        server_id = int(
+                            server_history[i]["ServerPlayerID"]
+                        )
+
+                        if server_id not in player_stats:
+                            continue
+
+                        server_player = next(
+                            (
+                                p for p in server_players
+                                if int(p["PlayerID"]) == server_id
+                            ),
+                            None
+                        )
+
+                        if not server_player:
+                            continue
+
+                        stats = player_stats[server_id]
+
+                        server_is_home = (
+                            int(server_player["PlayerNumber"]) <= 2
+                        )
+
+                        stats["ServeGames"] += 1
+
+                        server_won = (
+                            (server_is_home and home_won)
+                            or
+                            (not server_is_home and not home_won)
+                        )
+
+                        if server_won:
+                            stats["WonServeGames"] += 1
+
+            # -------------------------------------------------
+            # 5. BEREGN RANKING OG PROCENTER
+            # -------------------------------------------------
+
+            player_statistics = []
+
+            for stats in player_stats.values():
+
+                if stats["Matches"] > 0:
+                    stats["WinPercentage"] = round(
+                        stats["Wins"] / stats["Matches"] * 100,
+                        1
+                    )
+                else:
+                    stats["WinPercentage"] = 0
+
+                stats["RankingScore"] = round(
+                    (
+                        (stats["Wins"] + 2.5)
+                        /
+                        (stats["Matches"] + 5)
+                    ) * 100,
+                    1
+                )
+
+                if stats["ServeGames"] > 0:
+                    stats["ServeHoldPct"] = round(
+                        stats["WonServeGames"]
+                        / stats["ServeGames"] * 100,
+                        1
+                    )
+                else:
+                    stats["ServeHoldPct"] = None
+
+                player_statistics.append(stats)
+
+            player_statistics.sort(
+                key=lambda x: (
+                    x["RankingScore"],
+                    x["Wins"],
+                    x["Matches"]
+                ),
+                reverse=True
+            )
+
+            # -------------------------------------------------
+            # 6. RETURNER SCOREBOARD
+            # -------------------------------------------------
+
+            statistics = {
+                "TotalMatches": len(matches),
+                "TotalPlayers": len(total_players),
+                "HomeWins": home_wins,
+                "AwayWins": away_wins
+            }
+
+            return {
+                "group": group,
+                "period": period,
+                "statistics": statistics,
+                "playerStatistics": player_statistics,
+                "matches": matches
+            }
+
+    finally:
+        conn.close()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 class CorporateButtonCreate(BaseModel):
     button_id: str
     public_token: str
