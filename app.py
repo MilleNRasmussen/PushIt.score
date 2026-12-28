@@ -6335,8 +6335,7 @@ def get_group_scoreboard(group_id: int, period: str = "30days"):
                     ON pgm.GroupID = %s
                     AND pgm.PlayerID = CAST(mp.PlayerID AS UNSIGNED)
                     AND mp.PlayerID REGEXP '^[0-9]+$'
-                    AND pgm.CreatedAt <=
-                        COALESCE(mh.StartedAt, mh.Timestamp)
+                    
 
                 WHERE mh.IsCompleted = 1
                 {period_sql}
