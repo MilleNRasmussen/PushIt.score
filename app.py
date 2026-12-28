@@ -6166,6 +6166,7 @@ def get_group_scoreboard(group_id: int, period: str = "30days"):
 
     # Kun tilladte perioder
     period_intervals = {
+        "14days": 14,
         "30days": 30,
         "quarter": 90,
         "halfyear": 180,
