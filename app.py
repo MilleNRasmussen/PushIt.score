@@ -231,6 +231,269 @@ def get_match_rating_scopes(cur, match_id):
 
 
 
+
+
+
+
+
+
+def process_match_rating(cur, match_id):
+    """
+    Beregner Elo-rating for en færdig kamp.
+    """
+
+    K_FACTOR = 32.0
+
+    # 1. Kontrollér at kampen er færdig
+    cur.execute("""
+        SELECT
+            ID,
+            MatchTypeID,
+            IsCompleted
+        FROM MatchHeader
+        WHERE ID = %s
+        LIMIT 1
+    """, (match_id,))
+
+    match = cur.fetchone()
+
+    if not match or not match["IsCompleted"]:
+        return {"status": "not_completed"}
+
+    # 2. Find kampens resultat
+    cur.execute("""
+        SELECT HomeSet, AwaySet
+        FROM MatchesScoreActual
+        WHERE MatchHeaderID = %s
+        LIMIT 1
+    """, (match_id,))
+
+    score = cur.fetchone()
+
+    if not score:
+        return {"status": "no_score"}
+
+    if score["HomeSet"] == score["AwaySet"]:
+        return {"status": "invalid_result"}
+
+    home_won = int(score["HomeSet"] > score["AwaySet"])
+
+    # 3. Hent spillerne og deres hold
+    cur.execute("""
+        SELECT
+            PlayerID,
+            PlayerNumber
+        FROM MatchPlayers
+        WHERE MatchID = %s
+        ORDER BY PlayerNumber
+    """, (match_id,))
+
+    players = cur.fetchall()
+
+    if len(players) not in (2, 4):
+        return {"status": "invalid_player_count"}
+
+    # Korrekt holdfordeling
+    if len(players) == 2:
+        home_players = [
+            p for p in players
+            if int(p["PlayerNumber"]) == 1
+        ]
+
+        away_players = [
+            p for p in players
+            if int(p["PlayerNumber"]) == 2
+        ]
+
+    else:
+        home_players = [
+            p for p in players
+            if int(p["PlayerNumber"]) in (1, 2)
+        ]
+
+        away_players = [
+            p for p in players
+            if int(p["PlayerNumber"]) in (3, 4)
+        ]
+
+    if not home_players or not away_players:
+        return {"status": "invalid_teams"}
+
+    # 4. Find relevante rating-scopes
+    scopes = get_match_rating_scopes(cur, match_id)
+
+    processed_scopes = 0
+
+    for scope in scopes:
+
+        scope_type = scope["ScopeType"]
+        group_id = scope["GroupID"]
+        match_type_id = scope["MatchTypeID"]
+
+        # 5. Beskyt mod dobbeltberegning
+        cur.execute("""
+            INSERT IGNORE INTO PlayerRatingMatchScope
+            (
+                MatchID,
+                ScopeType,
+                GroupID,
+                MatchTypeID,
+                HomeWon,
+                KFactor
+            )
+            VALUES (%s, %s, %s, %s, %s, %s)
+        """, (
+            match_id,
+            scope_type,
+            group_id,
+            match_type_id,
+            home_won,
+            K_FACTOR
+        ))
+
+        if cur.rowcount != 1:
+            continue
+
+        # 6. Hent eksisterende ratings
+        player_ratings = {}
+
+        for player in players:
+            player_id = int(player["PlayerID"])
+
+            cur.execute("""
+                SELECT Rating
+                FROM PlayerRatingCurrent
+                WHERE PlayerID = %s
+                  AND ScopeType = %s
+                  AND GroupID = %s
+                  AND MatchTypeID = %s
+                LIMIT 1
+                FOR UPDATE
+            """, (
+                player_id,
+                scope_type,
+                group_id,
+                match_type_id
+            ))
+
+            rating_row = cur.fetchone()
+
+            player_ratings[player_id] = (
+                float(rating_row["Rating"])
+                if rating_row else 1500.0
+            )
+
+        # 7. Beregn holdenes gennemsnitsrating
+        home_avg = sum(
+            player_ratings[int(p["PlayerID"])]
+            for p in home_players
+        ) / len(home_players)
+
+        away_avg = sum(
+            player_ratings[int(p["PlayerID"])]
+            for p in away_players
+        ) / len(away_players)
+
+        # 8. Beregn forventet resultat
+        expected_home = 1 / (
+            1 + 10 ** ((away_avg - home_avg) / 400)
+        )
+
+        expected_away = 1 - expected_home
+
+        actual_home = 1.0 if home_won else 0.0
+        actual_away = 1.0 - actual_home
+
+        home_change = K_FACTOR * (
+            actual_home - expected_home
+        )
+
+        away_change = K_FACTOR * (
+            actual_away - expected_away
+        )
+
+        # 9. Opdater hver spiller
+        for player in players:
+
+            player_id = int(player["PlayerID"])
+
+            is_home = player in home_players
+
+            rating_before = player_ratings[player_id]
+
+            rating_change = (
+                home_change if is_home else away_change
+            )
+
+            rating_change = round(rating_change, 2)
+
+            rating_after = round(
+                rating_before + rating_change,
+                2
+            )
+
+            team = "HOME" if is_home else "AWAY"
+
+            # Gem historik
+            cur.execute("""
+                INSERT INTO PlayerRatingHistory
+                (
+                    MatchID,
+                    GroupID,
+                    PlayerID,
+                    Team,
+                    RatingBefore,
+                    RatingAfter,
+                    RatingChange,
+                    ScopeType,
+                    MatchTypeID
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """, (
+                match_id,
+                group_id,
+                player_id,
+                team,
+                rating_before,
+                rating_after,
+                rating_change,
+                scope_type,
+                match_type_id
+            ))
+
+            # Opdater aktuel rating
+            cur.execute("""
+                INSERT INTO PlayerRatingCurrent
+                (
+                    PlayerID,
+                    ScopeType,
+                    GroupID,
+                    MatchTypeID,
+                    Rating,
+                    MatchesPlayed
+                )
+                VALUES (%s, %s, %s, %s, %s, 1)
+                ON DUPLICATE KEY UPDATE
+                    Rating = VALUES(Rating),
+                    MatchesPlayed = MatchesPlayed + 1
+            """, (
+                player_id,
+                scope_type,
+                group_id,
+                match_type_id,
+                rating_after
+            ))
+
+        processed_scopes += 1
+
+    return {
+        "status": "ok",
+        "match_id": match_id,
+        "processed_scopes": processed_scopes
+    }
+
+
+
 # ---------- MODELS ----------
 class MatchCreate(BaseModel):
     match_type_id: int
