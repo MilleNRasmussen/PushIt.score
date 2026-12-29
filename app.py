@@ -494,6 +494,48 @@ def process_match_rating(cur, match_id):
 
 
 
+
+
+
+
+@app.post("/admin/test-rating/{match_id}")
+def test_rating(
+    match_id: int,
+    authorization: str | None = Header(default=None)
+):
+    require_super_admin(authorization)
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        result = process_match_rating(cur, match_id)
+
+        conn.commit()
+
+        return result
+
+    except Exception as e:
+        conn.rollback()
+        print("RATING TEST ERROR:", str(e), flush=True)
+
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
+
+    finally:
+        conn.close()
+
+
+
+
+
+
+
+
+
+
 # ---------- MODELS ----------
 class MatchCreate(BaseModel):
     match_type_id: int
@@ -3206,6 +3248,17 @@ async def webhook_point(request: Request):
                 cur,
                 data["match_id"]
             )
+
+
+
+            rating_result = process_match_rating(
+                cur,
+                data["match_id"]
+            )
+
+            print("RATING RESULT:", rating_result, flush=True)
+
+
 
             # Gem resultatet først
             conn.commit()
