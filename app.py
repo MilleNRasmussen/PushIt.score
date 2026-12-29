@@ -274,7 +274,7 @@ def follow_user(follower_id: int, followed_id: int):
         # Kontroller at begge brugere findes
         cur.execute("""
             SELECT ID
-            FROM Users
+            FROM 
             WHERE ID IN (%s, %s)
         """, (follower_id, followed_id))
 
@@ -678,7 +678,6 @@ async def create_user(
                 detail="En eller flere grupper findes ikke"
             )
 
-      
         if not is_super_admin:
 
             # Club Admin må vælge egne selvstændige grupper
@@ -692,8 +691,6 @@ async def create_user(
                 user["user_id"]
             ]
 
-            # Tilføj adgang til organisationernes grupper,
-            # hvis administratoren har organisationer.
             if admin_club_ids:
                 access_conditions.append(
                     f"cc.ClubID IN ({','.join(['%s'] * len(admin_club_ids))})"
@@ -721,16 +718,7 @@ async def create_user(
                     detail="Du har ikke adgang til alle valgte grupper"
                 )
 
-
-
-            
-          
-
-        
-
-
-
-
+        # Opret spiller
         email = email.strip().lower()
 
         cur.execute(
@@ -738,42 +726,40 @@ async def create_user(
             INSERT INTO Users (Navn, Email)
             VALUES (%s, %s)
             """,
-        (name, email)
+            (name, email)
         )
 
         user_id = cur.lastrowid
 
-# Opret automatisk en aktiv USER-konto
+        # Opret automatisk en aktiv USER-konto
         cur.execute(
             """
             INSERT INTO UserAccounts (UserID, GlobalRole)
             VALUES (%s, 'USER')
             """,
-        (user_id,)
+            (user_id,)
         )
 
         account_id = cur.lastrowid
 
-# Tilknyt e-mailen som primær, personlig og ikke-verificeret
-cur.execute(
-    """
-    INSERT INTO UserEmails
-        (UserAccountID, Email, EmailType, IsVerified, IsPrimary)
-    VALUES (%s, %s, 'PERSONAL', FALSE, TRUE)
-    """,
-    (account_id, email)
-)
+        # Tilknyt e-mailen som primær, personlig og ikke-verificeret
+        cur.execute(
+            """
+            INSERT INTO UserEmails
+                (UserAccountID, Email, EmailType, IsVerified, IsPrimary)
+            VALUES (%s, %s, 'PERSONAL', FALSE, TRUE)
+            """,
+            (account_id, email)
+        )
 
-
-
-        
-
+        # Tilknyt spilleren til grupperne
         for group_id in selected_group_ids:
             cur.execute("""
                 INSERT INTO PlayerGroupMembers (PlayerID, GroupID)
                 VALUES (%s, %s)
             """, (user_id, group_id))
 
+        # Gem avatar
         if avatar:
             os.makedirs("avatars", exist_ok=True)
             path = f"avatars/{user_id}.png"
@@ -798,6 +784,7 @@ cur.execute(
 
     finally:
         conn.close()
+
 
 
 # ---------- UPDATE USER ----------
