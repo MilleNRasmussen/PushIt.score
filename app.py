@@ -726,12 +726,47 @@ async def create_user(
             
           
 
+        
+
+
+
+
+        email = email.strip().lower()
+
         cur.execute(
-            "INSERT INTO Users (Navn, Email) VALUES (%s, %s)",
-            (name, email)
+            """
+            INSERT INTO Users (Navn, Email)
+            VALUES (%s, %s)
+            """,
+        (name, email)
         )
 
         user_id = cur.lastrowid
+
+# Opret automatisk en aktiv USER-konto
+        cur.execute(
+            """
+            INSERT INTO UserAccounts (UserID, GlobalRole)
+            VALUES (%s, 'USER')
+            """,
+        (user_id,)
+        )
+
+        account_id = cur.lastrowid
+
+# Tilknyt e-mailen som primær, personlig og ikke-verificeret
+cur.execute(
+    """
+    INSERT INTO UserEmails
+        (UserAccountID, Email, EmailType, IsVerified, IsPrimary)
+    VALUES (%s, %s, 'PERSONAL', FALSE, TRUE)
+    """,
+    (account_id, email)
+)
+
+
+
+        
 
         for group_id in selected_group_ids:
             cur.execute("""
