@@ -1164,6 +1164,9 @@ async def update_user(
 
 
 
+
+
+
 # ---------- CHECK UNFINISHED MATCHES ----------
 @app.post("/check-unfinished-matches")
 def check_unfinished_matches(data: MatchPlayersCheck):
@@ -1175,9 +1178,7 @@ def check_unfinished_matches(data: MatchPlayersCheck):
     cur = conn.cursor()
 
     try:
-        # Fjern eventuelle dubletter
         player_ids = list(set(data.players))
-
         placeholders = ",".join(["%s"] * len(player_ids))
 
         cur.execute(f"""
@@ -1187,49 +1188,86 @@ def check_unfinished_matches(data: MatchPlayersCheck):
                 mh.Status,
                 mh.StartedAt,
                 COUNT(DISTINCT mp.PlayerID) AS player_count
-
             FROM MatchHeader mh
-
             JOIN MatchPlayers mp
                 ON mp.MatchID = mh.ID
-
             WHERE mp.PlayerID IN ({placeholders})
               AND mh.IsCompleted = 0
-
             GROUP BY
                 mh.ID,
                 mh.TableID,
                 mh.Status,
                 mh.StartedAt
-
             HAVING COUNT(DISTINCT mp.PlayerID) = %s
-
             ORDER BY mh.ID DESC
-
         """, (*player_ids, len(player_ids)))
 
         matches = cur.fetchall()
 
-        return {
-            "matches": matches
-        }
+        for match in matches:
+
+            # Hent spillere
+            cur.execute("""
+                SELECT
+                    mp.PlayerID,
+                    mp.PlayerNumber,
+                    u.Navn
+                FROM MatchPlayers mp
+                JOIN Users u
+                    ON u.ID = mp.PlayerID
+                WHERE mp.MatchID = %s
+                ORDER BY mp.PlayerNumber
+            """, (match["match_id"],))
+
+            players = cur.fetchall()
+
+            match["players"] = players
+
+            # Hent aktuel stilling
+            cur.execute("""
+                SELECT
+                    COALESCE(HomeSet, 0) AS HomeSet,
+                    COALESCE(AwaySet, 0) AS AwaySet,
+                    COALESCE(HomeGame, 0) AS HomeGame,
+                    COALESCE(AwayGame, 0) AS AwayGame,
+                    COALESCE(HomeTeamPoint, 0) AS HomeTeamPoint,
+                    COALESCE(AwayTeamPoint, 0) AS AwayTeamPoint
+                FROM MatchesScoreActual
+                WHERE MatchHeaderID = %s
+                LIMIT 1
+            """, (match["match_id"],))
+
+            score = cur.fetchone()
+
+            match["score"] = score or {
+                "HomeSet": 0,
+                "AwaySet": 0,
+                "HomeGame": 0,
+                "AwayGame": 0,
+                "HomeTeamPoint": 0,
+                "AwayTeamPoint": 0
+            }
+
+        return {"matches": matches}
 
     except Exception as e:
-
-        print(
-            "CHECK UNFINISHED MATCHES ERROR:",
-            str(e)
-        )
-
+        print("CHECK UNFINISHED MATCHES ERROR:", str(e))
         conn.rollback()
-
-        return {
-            "error": str(e)
-        }
+        return {"error": str(e)}
 
     finally:
         cur.close()
         conn.close()
+
+
+
+
+
+
+
+
+
+
 
 
 
