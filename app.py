@@ -1278,10 +1278,34 @@ def resume_match(match_id: int):
     cur = conn.cursor()
 
     try:
+        # Hent kampstatus og tidspunkt for seneste aktivitet
         cur.execute("""
-            SELECT Status, IsCompleted
-            FROM MatchHeader
-            WHERE ID = %s
+            SELECT
+                mh.Status,
+                mh.IsCompleted,
+
+                CASE
+                    WHEN TIMESTAMPDIFF(
+                        MINUTE,
+                        COALESCE(md.LastPoint, mh.StartedAt),
+                        NOW()
+                    ) > 20
+                    THEN 1
+                    ELSE 0
+                END AS NeedsFreshTimeout
+
+            FROM MatchHeader mh
+
+            LEFT JOIN (
+                SELECT
+                    MatchHeaderID,
+                    MAX(Timestamp) AS LastPoint
+                FROM MatchDetailPoint
+                WHERE Deleted = 0
+                GROUP BY MatchHeaderID
+            ) md ON md.MatchHeaderID = mh.ID
+
+            WHERE mh.ID = %s
             LIMIT 1
         """, (match_id,))
 
@@ -1304,17 +1328,27 @@ def resume_match(match_id: int):
         ]:
             return {"status": "invalid_status"}
 
+        # Hvis seneste aktivitet er over 20 minutter gammel,
+        # starter de 10 minutter forfra fra genoptagelsen.
+        # Ellers nulstilles PausedAt, så LastPoint anvendes.
         cur.execute("""
             UPDATE MatchHeader
             SET
                 Status = 'Live',
-                PausedAt = NULL
+                PausedAt = CASE
+                    WHEN %s = 1 THEN NOW()
+                    ELSE NULL
+                END
             WHERE ID = %s
               AND IsCompleted = 0
-        """, (match_id,))
+        """, (
+            match["NeedsFreshTimeout"],
+            match_id
+        ))
 
         conn.commit()
 
+        # Send statusændring til tilsluttede klienter
         for queue in clients:
             queue.put_nowait({
                 "type": "matchStatusChanged",
@@ -1322,7 +1356,10 @@ def resume_match(match_id: int):
                 "status": "Live"
             })
 
-        return {"status": "Live"}
+        return {
+            "status": "Live",
+            "fresh_timeout": bool(match["NeedsFreshTimeout"])
+        }
 
     except Exception as e:
         conn.rollback()
@@ -1330,9 +1367,8 @@ def resume_match(match_id: int):
         return {"error": str(e)}
 
     finally:
+        cur.close()
         conn.close()
-
-
 
 
 
