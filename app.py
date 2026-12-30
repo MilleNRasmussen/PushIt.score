@@ -2953,27 +2953,22 @@ def reset_live_setup(data: dict):
 
 
 
+
 @app.get("/api/live/{token}")
 def get_live_match(token: str):
     conn = get_conn()
     cur = conn.cursor()
 
     try:
-        # Find latest unfinished match for this token.
+        # Find the latest active match for this public token.
         cur.execute("""
-            SELECT
-                ID,
-                Status,
-                IsCompleted
+            SELECT ID, Status
             FROM MatchHeader
             WHERE PublicToken = %s
-              AND IsCompleted = 0
               AND Status IN (
                   'Live',
-                  'Paused',
-                  'ManualPaused',
-                  'SystemPaused',
-                  'Closed'
+                  'FinishedPending',
+                  'SystemPaused'
               )
             ORDER BY ID DESC
             LIMIT 1
@@ -2988,14 +2983,13 @@ def get_live_match(token: str):
                 "setup_active": False
             }
 
-        # No unfinished match: check QR setup.
+        # If no match exists, check whether the QR setup is still active.
         cur.execute("""
             SELECT
                 ls.Active,
                 lss.UpdatedAt,
                 CASE
-                    WHEN lss.UpdatedAt IS NULL
-                      OR lss.UpdatedAt < NOW() - INTERVAL 2 MINUTE
+                    WHEN ls.UpdatedAt < NOW() - INTERVAL 2 MINUTE
                     THEN 1
                     ELSE 0
                 END AS IsExpired
@@ -3043,7 +3037,6 @@ def get_live_match(token: str):
     finally:
         cur.close()
         conn.close()
-
 
 
 
