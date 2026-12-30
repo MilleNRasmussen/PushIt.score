@@ -1175,7 +1175,10 @@ def check_unfinished_matches(data: MatchPlayersCheck):
     cur = conn.cursor()
 
     try:
-        placeholders = ",".join(["%s"] * len(data.players))
+        # Fjern eventuelle dubletter
+        player_ids = list(set(data.players))
+
+        placeholders = ",".join(["%s"] * len(player_ids))
 
         cur.execute(f"""
             SELECT
@@ -1184,33 +1187,49 @@ def check_unfinished_matches(data: MatchPlayersCheck):
                 mh.Status,
                 mh.StartedAt,
                 COUNT(DISTINCT mp.PlayerID) AS player_count
+
             FROM MatchHeader mh
+
             JOIN MatchPlayers mp
                 ON mp.MatchID = mh.ID
+
             WHERE mp.PlayerID IN ({placeholders})
               AND mh.IsCompleted = 0
+
             GROUP BY
                 mh.ID,
                 mh.TableID,
                 mh.Status,
                 mh.StartedAt
+
             HAVING COUNT(DISTINCT mp.PlayerID) = %s
+
             ORDER BY mh.ID DESC
-        """, (*data.players, len(set(data.players))))
+
+        """, (*player_ids, len(player_ids)))
 
         matches = cur.fetchall()
 
-        return {"matches": matches}
+        return {
+            "matches": matches
+        }
 
     except Exception as e:
-        print("CHECK UNFINISHED MATCHES ERROR:", str(e))
-        return {"error": str(e)}
+
+        print(
+            "CHECK UNFINISHED MATCHES ERROR:",
+            str(e)
+        )
+
+        conn.rollback()
+
+        return {
+            "error": str(e)
+        }
 
     finally:
+        cur.close()
         conn.close()
-
-
-
 
 
 
