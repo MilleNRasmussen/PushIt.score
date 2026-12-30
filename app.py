@@ -5819,6 +5819,7 @@ def remove_user_from_group(
 @app.get("/users")
 def read_users(
     group_id: int | None = None,
+    match_type_id: int | None = None,
     authorization: str | None = Header(default=None)
 ):
     user = get_current_user(authorization)
@@ -5863,6 +5864,7 @@ def read_users(
                     FROM Users u
                     ORDER BY u.Navn
                 """)
+
             elif group_id == -1:
                 cur.execute("""
                     SELECT
@@ -5899,6 +5901,7 @@ def read_users(
                     WHERE pgm.PlayerID IS NULL
                     ORDER BY u.Navn
                 """)
+
             else:
                 cur.execute("""
                     SELECT DISTINCT
@@ -5935,6 +5938,7 @@ def read_users(
                     WHERE pgm.GroupID = %s
                     ORDER BY u.Navn
                 """, (group_id,))
+
         else:
             if group_id == -1:
                 return []
@@ -5979,6 +5983,7 @@ def read_users(
                     )
                     ORDER BY u.Navn
                 """, (user["user_id"],))
+
             else:
                 cur.execute("""
                     SELECT DISTINCT
@@ -6022,7 +6027,42 @@ def read_users(
                     ORDER BY u.Navn
                 """, (group_id, user["user_id"]))
 
-        return cur.fetchall()
+        players = cur.fetchall()
+
+        # Hent rating for den valgte sport
+        if match_type_id is not None and players:
+            player_ids = [
+                int(player["id"])
+                for player in players
+            ]
+
+            placeholders = ",".join(["%s"] * len(player_ids))
+
+            cur.execute(f"""
+                SELECT
+                    PlayerID,
+                    Rating
+                FROM PlayerRatingCurrent
+                WHERE ScopeType = 'SPORT'
+                  AND GroupID = 0
+                  AND MatchTypeID = %s
+                  AND PlayerID IN ({placeholders})
+            """, (match_type_id, *player_ids))
+
+            rating_rows = cur.fetchall()
+
+            ratings = {
+                int(row["PlayerID"]): float(row["Rating"])
+                for row in rating_rows
+            }
+
+            for player in players:
+                player["rating"] = ratings.get(
+                    int(player["id"]),
+                    1500.0
+                )
+
+        return players
 
     finally:
         conn.close()
