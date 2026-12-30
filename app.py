@@ -2959,15 +2959,21 @@ def get_live_match(token: str):
     cur = conn.cursor()
 
     try:
-        # Find the latest active match for this public token.
+        # Find latest unfinished match for this token.
         cur.execute("""
-            SELECT ID, Status
+            SELECT
+                ID,
+                Status,
+                IsCompleted
             FROM MatchHeader
             WHERE PublicToken = %s
+              AND IsCompleted = 0
               AND Status IN (
                   'Live',
-                  'FinishedPending',
-                  'SystemPaused'
+                  'Paused',
+                  'ManualPaused',
+                  'SystemPaused',
+                  'Closed'
               )
             ORDER BY ID DESC
             LIMIT 1
@@ -2982,13 +2988,14 @@ def get_live_match(token: str):
                 "setup_active": False
             }
 
-        # If no match exists, check whether the QR setup is still active.
+        # No unfinished match: check QR setup.
         cur.execute("""
             SELECT
                 ls.Active,
                 lss.UpdatedAt,
                 CASE
-                    WHEN ls.UpdatedAt < NOW() - INTERVAL 2 MINUTE
+                    WHEN lss.UpdatedAt IS NULL
+                      OR lss.UpdatedAt < NOW() - INTERVAL 2 MINUTE
                     THEN 1
                     ELSE 0
                 END AS IsExpired
@@ -3030,17 +3037,12 @@ def get_live_match(token: str):
 
     except Exception as e:
         conn.rollback()
+        print("GET LIVE MATCH ERROR:", str(e))
         return {"error": str(e)}
 
     finally:
+        cur.close()
         conn.close()
-
-
-
-
-
-
-
 
 
 
