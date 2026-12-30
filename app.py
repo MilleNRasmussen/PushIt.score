@@ -1210,6 +1210,79 @@ def check_unfinished_matches(data: MatchPlayersCheck):
         conn.close()
 
 
+
+
+
+
+@app.post("/resume-match/{match_id}")
+def resume_match(match_id: int):
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    try:
+        cur.execute("""
+            SELECT Status, IsCompleted
+            FROM MatchHeader
+            WHERE ID = %s
+            LIMIT 1
+        """, (match_id,))
+
+        match = cur.fetchone()
+
+        if not match:
+            return {"status": "not_found"}
+
+        if match["IsCompleted"]:
+            return {"status": "completed"}
+
+        if match["Status"] == "Live":
+            return {"status": "already_live"}
+
+        if match["Status"] not in [
+            "Closed",
+            "Paused",
+            "ManualPaused",
+            "SystemPaused"
+        ]:
+            return {"status": "invalid_status"}
+
+        cur.execute("""
+            UPDATE MatchHeader
+            SET
+                Status = 'Live',
+                PausedAt = NULL
+            WHERE ID = %s
+              AND IsCompleted = 0
+        """, (match_id,))
+
+        conn.commit()
+
+        for queue in clients:
+            queue.put_nowait({
+                "type": "matchStatusChanged",
+                "match_id": match_id,
+                "status": "Live"
+            })
+
+        return {"status": "Live"}
+
+    except Exception as e:
+        conn.rollback()
+        print("RESUME MATCH ERROR:", str(e))
+        return {"error": str(e)}
+
+    finally:
+        conn.close()
+
+
+
+
+
+
+
+
+
 def send_match_notification(match_id, player_names):
     try:
         api_key = os.getenv("RESEND_API_KEY")
