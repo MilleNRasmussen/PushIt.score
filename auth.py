@@ -866,12 +866,6 @@ def send_email_verification_otp(user_account_id: int, user_email_id: int, email:
 
 
 
-
-
-# ---------------------------------------------------------------------------
-# Public registration: create account and send verification OTP
-# ---------------------------------------------------------------------------
-
 @auth_router.post("/register/request")
 def request_public_registration(data: RegisterRequest):
     name = str(data.name or "").strip()
@@ -919,7 +913,10 @@ def request_public_registration(data: RegisterRequest):
                 email_id = existing_email["UserEmailID"]
 
                 if not existing_email["IsActive"]:
-                    raise HTTPException(status_code=403, detail="Account is inactive")
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Account is inactive"
+                    )
 
             else:
                 # Reuse an existing player if the legacy email matches
@@ -977,6 +974,20 @@ def request_public_registration(data: RegisterRequest):
                 )
                 email_id = cur.lastrowid
 
+            # Ensure every registered player has a global Elo rating.
+            # INSERT IGNORE preserves an existing rating.
+            cur.execute(
+                """
+                INSERT IGNORE INTO PlayerRatingCurrent
+                    (PlayerID, GroupID, Rating, MatchesPlayed, ScopeType, MatchTypeID)
+                SELECT
+                    UserID, 0, 1500.00, 0, 'GLOBAL', 0
+                FROM UserAccounts
+                WHERE ID = %s
+                """,
+                (account_id,),
+            )
+
         conn.commit()
 
         # Send OTP using the existing verification system.
@@ -996,6 +1007,7 @@ def request_public_registration(data: RegisterRequest):
         if conn:
             conn.rollback()
         raise
+
     except Exception:
         if conn:
             conn.rollback()
@@ -1004,9 +1016,27 @@ def request_public_registration(data: RegisterRequest):
             status_code=500,
             detail="Could not start registration"
         )
+
     finally:
         if conn:
             conn.close()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
