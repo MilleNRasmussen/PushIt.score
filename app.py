@@ -925,8 +925,8 @@ def update_my_profile(
 
 
 
-# ---------- CREATE USER + AVATAR ----------
 
+# ---------- CREATE USER + AVATAR ----------
 
 @app.post("/users")
 async def create_user(
@@ -984,9 +984,6 @@ async def create_user(
             )
 
         if not is_super_admin:
-
-            # Club Admin må vælge egne selvstændige grupper
-            # samt grupper tilknyttet egne organisationer.
 
             access_conditions = [
                 "pg.CreatedByUserID = %s"
@@ -1047,6 +1044,16 @@ async def create_user(
 
         account_id = cur.lastrowid
 
+        # Opret global Elo-rating med startværdi 1500
+        cur.execute(
+            """
+            INSERT INTO PlayerRatingCurrent
+                (PlayerID, GroupID, Rating, MatchesPlayed, ScopeType, MatchTypeID)
+            VALUES (%s, 0, 1500.00, 0, 'GLOBAL', 0)
+            """,
+            (user_id,)
+        )
+
         # Tilknyt e-mailen som primær, personlig og ikke-verificeret
         cur.execute(
             """
@@ -1089,7 +1096,6 @@ async def create_user(
 
     finally:
         conn.close()
-
 
 
 # ---------- UPDATE USER ----------
