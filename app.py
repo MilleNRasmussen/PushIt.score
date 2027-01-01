@@ -6276,6 +6276,10 @@ def get_club(token: str):
 
 
 
+
+
+
+
 @app.get("/api/scoreboard/{token}")
 def get_scoreboard(token: str):
     conn = get_conn()
@@ -6748,17 +6752,56 @@ def get_scoreboard(token: str):
 
                 player_statistics.append(stats)
 
+            # =====================================================
+            # 9. HENT GLOBAL ELO-RATING
+            # =====================================================
+
+            if player_statistics:
+
+                player_ids = [
+                    int(player["PlayerID"])
+                    for player in player_statistics
+                ]
+
+                placeholders = ",".join(
+                    ["%s"] * len(player_ids)
+                )
+
+                cursor.execute(f"""
+                    SELECT
+                        PlayerID,
+                        Rating
+                    FROM PlayerRatingCurrent
+                    WHERE ScopeType = 'GLOBAL'
+                      AND GroupID = 0
+                      AND MatchTypeID = 0
+                      AND PlayerID IN ({placeholders})
+                """, tuple(player_ids))
+
+                rating_rows = cursor.fetchall()
+
+                ratings = {
+                    int(row["PlayerID"]): float(row["Rating"])
+                    for row in rating_rows
+                }
+
+                for player in player_statistics:
+                    player["Rating"] = ratings.get(
+                        int(player["PlayerID"]),
+                        1500.0
+                    )
+
+            # =====================================================
+            # 10. SORTER EFTER ELO
+            # =====================================================
+
             player_statistics.sort(
-                key=lambda x: (
-                    x["RankingScore"],
-                    x["Wins"],
-                    x["Matches"]
-                ),
+                key=lambda x: x["Rating"],
                 reverse=True
             )
 
             # =====================================================
-            # 9. SAMLET STATISTIK
+            # 11. SAMLET STATISTIK
             # =====================================================
 
             statistics = {
@@ -6770,7 +6813,7 @@ def get_scoreboard(token: str):
             }
 
             # =====================================================
-            # 10. RETURNER SCOREBOARD
+            # 12. RETURNER SCOREBOARD
             # =====================================================
 
             return {
@@ -6783,6 +6826,16 @@ def get_scoreboard(token: str):
 
     finally:
         conn.close()
+
+
+
+
+
+
+
+
+
+
 
 
 
