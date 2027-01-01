@@ -124,6 +124,7 @@ def check_match_completed(cur, match_id):
 
 
 
+
 def get_match_rating_scopes(cur, match_id):
     """
     Returnerer alle relevante rating-scopes for en kamp.
@@ -135,15 +136,21 @@ def get_match_rating_scopes(cur, match_id):
         Kampe med en gyldig MatchTypeID.
 
     GROUP:
-        Kampe hvor samtlige spillere er medlemmer af gruppen.
+        PRIVATE/CLUB: Alle spillere skal være medlemmer.
+        COMPANY: Kampen tilhører virksomhedens CustomerClub.
 
     GROUP_SPORT:
-        Samme gruppemedlemskab, opdelt pr. sportsgren.
+        Samme grupperating opdelt pr. sportsgren.
     """
 
-    # Hent kampens MatchTypeID
+    # -------------------------------------------------
+    # 1. HENT KAMPEN
+    # -------------------------------------------------
+
     cur.execute("""
-        SELECT MatchTypeID
+        SELECT
+            MatchTypeID,
+            PublicToken
         FROM MatchHeader
         WHERE ID = %s
         LIMIT 1
@@ -155,8 +162,12 @@ def get_match_rating_scopes(cur, match_id):
         return []
 
     match_type_id = int(match["MatchTypeID"] or 0)
+    public_token = match["PublicToken"]
 
-    # Alle kampe tæller med i global rating
+    # -------------------------------------------------
+    # 2. GLOBAL RATING
+    # -------------------------------------------------
+
     scopes = [
         {
             "ScopeType": "GLOBAL",
@@ -165,7 +176,10 @@ def get_match_rating_scopes(cur, match_id):
         }
     ]
 
-    # Kontrollér om sportsgrenen findes
+    # -------------------------------------------------
+    # 3. KONTROLLÉR SPORT
+    # -------------------------------------------------
+
     cur.execute("""
         SELECT ID
         FROM MatchType
@@ -173,7 +187,10 @@ def get_match_rating_scopes(cur, match_id):
         LIMIT 1
     """, (match_type_id,))
 
-    valid_sport = match_type_id > 0 and cur.fetchone() is not None
+    valid_sport = (
+        match_type_id > 0
+        and cur.fetchone() is not None
+    )
 
     if valid_sport:
         scopes.append({
@@ -182,7 +199,10 @@ def get_match_rating_scopes(cur, match_id):
             "MatchTypeID": match_type_id
         })
 
-    # Find antal unikke spillere i kampen
+    # -------------------------------------------------
+    # 4. FIND ANTAL SPILLERE I KAMPEN
+    # -------------------------------------------------
+
     cur.execute("""
         SELECT COUNT(DISTINCT PlayerID) AS PlayerCount
         FROM MatchPlayers
@@ -194,23 +214,62 @@ def get_match_rating_scopes(cur, match_id):
     if player_count == 0:
         return scopes
 
-    # Find grupper hvor alle kampens spillere er medlemmer
+    # Brug set for at undgå dubletter
+    group_ids = set()
+
+    # -------------------------------------------------
+    # 5. FIND PRIVATE OG CLUB GRUPPER
+    # -------------------------------------------------
+
     cur.execute("""
         SELECT pgm.GroupID
         FROM MatchPlayers mp
+
         JOIN PlayerGroupMembers pgm
             ON pgm.PlayerID = mp.PlayerID
+
+        JOIN PlayerGroups pg
+            ON pg.ID = pgm.GroupID
+
         WHERE mp.MatchID = %s
+          AND pg.IsActive = 1
+          AND pg.GroupType IN ('PRIVATE', 'CLUB')
+
         GROUP BY pgm.GroupID
+
         HAVING COUNT(DISTINCT mp.PlayerID) = %s
     """, (match_id, player_count))
 
-    group_ids = [
-        int(row["GroupID"])
-        for row in cur.fetchall()
-    ]
+    for row in cur.fetchall():
+        group_ids.add(int(row["GroupID"]))
 
-    for group_id in group_ids:
+    # -------------------------------------------------
+    # 6. FIND COMPANY GRUPPER VIA CUSTOMERCLUB
+    # -------------------------------------------------
+
+    cur.execute("""
+        SELECT DISTINCT
+            pg.ID AS GroupID
+
+        FROM CustomerClub cc
+
+        JOIN PlayerGroups pg
+            ON pg.ClubID = cc.ClubID
+
+        WHERE cc.PublicToken = %s
+          AND cc.IsActive = 1
+          AND pg.IsActive = 1
+          AND pg.GroupType = 'COMPANY'
+    """, (public_token,))
+
+    for row in cur.fetchall():
+        group_ids.add(int(row["GroupID"]))
+
+    # -------------------------------------------------
+    # 7. OPRET GROUP OG GROUP_SPORT SCOPES
+    # -------------------------------------------------
+
+    for group_id in sorted(group_ids):
 
         # Generel grupperating
         scopes.append({
