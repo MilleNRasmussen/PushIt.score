@@ -6844,6 +6844,7 @@ def get_scoreboard(token: str):
 
 
 
+
 @app.get("/api/group-scoreboard/{group_id}")
 def get_group_scoreboard(group_id: int, period: str = "30days", sport: str = "all"):
 
@@ -6891,18 +6892,10 @@ def get_group_scoreboard(group_id: int, period: str = "30days", sport: str = "al
 
             # -------------------------------------------------
             # 2. HENT AFSLUTTEDE KAMPE I GRUPPEN
-            #
-            # Alle spillere i kampen skal være medlemmer
-            # på kampdatoen.
-            #
-            # Kun kampe med præcis 2 eller 4 spillere.
             # -------------------------------------------------
 
             interval_days = period_intervals[period]
 
-            period_sql = ""
-
-           
             period_sql = ""
             sport_sql = ""
             query_params = [group_id]
@@ -6932,14 +6925,6 @@ def get_group_scoreboard(group_id: int, period: str = "30days", sport: str = "al
                     detail="Invalid sport"
                 )
 
-
-
-
-
-
-
-
-
             query = f"""
                 SELECT
                     mh.ID AS MatchID,
@@ -6965,7 +6950,6 @@ def get_group_scoreboard(group_id: int, period: str = "30days", sport: str = "al
                     ON pgm.GroupID = %s
                     AND pgm.PlayerID = CAST(mp.PlayerID AS UNSIGNED)
                     AND mp.PlayerID REGEXP '^[0-9]+$'
-                    
 
                 WHERE mh.IsCompleted = 1
                 {period_sql}
@@ -7261,8 +7245,7 @@ def get_group_scoreboard(group_id: int, period: str = "30days", sport: str = "al
 
                         server_won = (
                             (server_is_home and home_won)
-                            or
-                            (not server_is_home and not home_won)
+                            or (not server_is_home and not home_won)
                         )
 
                         if server_won:
@@ -7304,22 +7287,56 @@ def get_group_scoreboard(group_id: int, period: str = "30days", sport: str = "al
 
                 player_statistics.append(stats)
 
+            # -------------------------------------------------
+            # 6. HENT GRUPPENS ELO-RATING
+            # -------------------------------------------------
+
+            if player_statistics:
+
+                player_ids = [
+                    int(player["PlayerID"])
+                    for player in player_statistics
+                ]
+
+                placeholders = ",".join(
+                    ["%s"] * len(player_ids)
+                )
+
+                cursor.execute(f"""
+                    SELECT
+                        PlayerID,
+                        Rating
+                    FROM PlayerRatingCurrent
+                    WHERE ScopeType = 'GROUP'
+                      AND GroupID = %s
+                      AND MatchTypeID = 0
+                      AND PlayerID IN ({placeholders})
+                """, tuple([group_id] + player_ids))
+
+                rating_rows = cursor.fetchall()
+
+                ratings = {
+                    int(row["PlayerID"]): float(row["Rating"])
+                    for row in rating_rows
+                }
+
+                for player in player_statistics:
+                    player["Rating"] = ratings.get(
+                        int(player["PlayerID"]),
+                        1500.0
+                    )
+
+            # -------------------------------------------------
+            # 7. SORTER EFTER GRUPPENS ELO
+            # -------------------------------------------------
+
             player_statistics.sort(
-                key=lambda x: (
-                    x["RankingScore"],
-                    x["ServeHoldPct"] if x["ServeHoldPct"] is not None else -1,
-                    x["Wins"],
-                    x["Matches"]
-                ),
-
-
-
-            
+                key=lambda x: x["Rating"],
                 reverse=True
             )
 
             # -------------------------------------------------
-            # 6. RETURNER SCOREBOARD
+            # 8. RETURNER SCOREBOARD
             # -------------------------------------------------
 
             statistics = {
@@ -7339,7 +7356,6 @@ def get_group_scoreboard(group_id: int, period: str = "30days", sport: str = "al
 
     finally:
         conn.close()
-
 
 
 
