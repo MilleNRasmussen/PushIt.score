@@ -2948,7 +2948,6 @@ def save_live_setup_state(data: dict):
 
 
 
-
 @app.get("/api/live/setup/state/{token}")
 def get_live_setup_state(token: str):
     conn = get_conn()
@@ -2957,74 +2956,46 @@ def get_live_setup_state(token: str):
     try:
         cur.execute("""
             SELECT
-                lss.State,
+                ls.Active,
                 ls.UpdatedAt,
+                lss.State,
                 CASE
                     WHEN ls.UpdatedAt < NOW() - INTERVAL 2 MINUTE
                     THEN 1
                     ELSE 0
                 END AS IsExpired
-            FROM LiveSetupState lss
-            JOIN LiveSetup ls
-            ON ls.Token = lss.Token
-            WHERE lss.Token = %s
+            FROM LiveSetup ls
+            LEFT JOIN LiveSetupState lss
+                ON lss.Token = ls.Token
+            WHERE ls.Token = %s
             LIMIT 1
         """, (token,))
 
-
-
-
-
-
-
-
-
-
-        
-
         row = cur.fetchone()
 
-        # Ingen gemt opsætning: sørg for, at den er deaktiveret
-        if not row:
-            cur.execute("""
-                UPDATE LiveSetup
-                SET Active = FALSE,
-                    UpdatedAt = NOW()
-                WHERE Token = %s
-            """, (token,))
+        if not row or not row["Active"] or row["IsExpired"]:
+            if row and row["Active"]:
+                cur.execute("""
+                    UPDATE LiveSetup
+                    SET Active = FALSE
+                    WHERE Token = %s
+                """, (token,))
 
-            conn.commit()
+                cur.execute("""
+                    DELETE FROM LiveSetupState
+                    WHERE Token = %s
+                """, (token,))
 
-            return {
-                "active": False,
-                "state": None
-            }
-
-        # Opsætningen er mere end 2 minutter gammel
-        if row["IsExpired"]:
-            cur.execute("""
-                UPDATE LiveSetup
-                SET Active = FALSE,
-                    UpdatedAt = NOW()
-                WHERE Token = %s
-            """, (token,))
-
-            cur.execute("""
-                DELETE FROM LiveSetupState
-                WHERE Token = %s
-            """, (token,))
-
-            conn.commit()
+                conn.commit()
 
             return {
                 "active": False,
                 "state": None
             }
 
-        # Opsætningen er stadig gyldig
         return {
             "active": True,
-            "state": json.loads(row["State"]),
+            "state": json.loads(row["State"]) if row["State"] else None,
             "updatedAt": row["UpdatedAt"]
         }
 
@@ -3033,7 +3004,14 @@ def get_live_setup_state(token: str):
         return {"error": str(e)}
 
     finally:
+        cur.close()
         conn.close()
+
+
+
+
+
+
 
 
 
